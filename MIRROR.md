@@ -9,7 +9,7 @@ is made available to users over a network.
 |---|---|
 | Licence | **AGPL-3.0-or-later** (`LICENSE`) |
 | Mirrored subtree | `software/2bee.app/` |
-| Source revision | `f1ab188b2fb9713d69764ff76d307b9864ffc216` |
+| Source revision | `991b2259177457e2b9e92ba677bb9c7990e1d641` |
 | Mechanism ruling | 2026-09-04, adopting the 2026-08-11 analysis |
 
 ## What is here
