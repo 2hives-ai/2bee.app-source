@@ -71,6 +71,7 @@ import {
   withQty,
   withRowOverrides,
   splitObjectKeys,
+  supportOn,
   writeBinaryStl,
   type JobState,
   type Obj,
@@ -922,6 +923,21 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
       if (wantTp.current === id) setTp(next);
     })();
   }, [view3d, r1, engine]);
+  // Support exists only in the slice, so with support on the canvas opens on "Sliced" once a slice of this plate is
+  // ready (founder 2026-11-29: "when the support is on in the 3d I would see the support in the 3d canvas"). Once per
+  // time support is turned on: a later click on "Model" is kept, and turning support off and on again switches back.
+  const supportHere = supportOn(job, showPlate);
+  const autoSliced = useRef(false);
+  useEffect(() => {
+    if (!supportHere) {
+      autoSliced.current = false;
+      return;
+    }
+    if (r1 && !autoSliced.current) {
+      autoSliced.current = true;
+      setView3d('sliced');
+    }
+  }, [supportHere, r1]);
   useEffect(() => {
     // a failed read is retried on the next "Sliced" click, not in a loop
     if (view3d === 'model' && tp?.error) wantTp.current = null;
@@ -1369,6 +1385,16 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
                 <button type="button" aria-pressed={slicedView} onClick={() => setView3d('sliced')} data-testid="p3d-view-sliced">
                   Sliced
                 </button>
+              </div>
+            )}
+            {supportHere && !slicedView && (
+              <div className="p3d-viewhint" role="status" data-testid="p3d-support-hint">
+                {r1 ? 'Support is on. It is part of the slice: choose Sliced to see it (green).' : 'Support is on. It shows in the Sliced view when the slice is ready.'}
+              </div>
+            )}
+            {supportHere && slicedView && tpHere?.path && tpHere.path.kinds.support.pos.length === 0 && (
+              <div className="p3d-viewhint" role="status" data-testid="p3d-support-none">
+                Support is on, but this slice has no support: the slicer found no overhang that needs it.
               </div>
             )}
             {slicedView && !tpHere?.path && (

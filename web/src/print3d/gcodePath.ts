@@ -49,6 +49,7 @@ export const KIND_COLOR: Record<PathKind, string> = {
 /** OrcaSlicer / 2bee.fdm feature names → kind. A name not listed here goes to 'other' and is reported by name. */
 const FEATURE_KIND: Record<string, PathKind> = {
   'outer wall': 'outer',
+  'overhang wall': 'outer',
   'inner wall': 'inner',
   'sparse infill': 'infill',
   'internal solid infill': 'solid',

@@ -170,6 +170,17 @@ export const plateNumbers = (job: JobState): number[] =>
 
 export const plateObjects = (job: JobState, plate: number): Obj[] => job.objects.filter((o) => o.plate === plate);
 
+/** True when this plate's job asks for support: the job-wide setting, or the own setting of a part on the plate.
+ * Read from the overrides only. A process preset that turns support on by itself is not seen here; the sliced
+ * view still draws its support, the tab just does not switch to it on its own. */
+export function supportOn(job: JobState, plate: number): boolean {
+  const on = (v: string | undefined) => v !== undefined && /^(1|true)$/i.test(String(v).trim());
+  const own = plateObjects(job, plate).map((o) => o.overrides?.enable_support);
+  // an own '0' on every part beats a job-wide '1': no part on the plate then gets support
+  if (own.length && own.every((v) => v !== undefined && !on(v))) return false;
+  return on(job.overrides.enable_support) || own.some(on);
+}
+
 /**
  * The body every job route takes (pnp `jobBody`). With `forArrange` every
  * placement is dropped so the bridge arranges from scratch.

@@ -1,7 +1,7 @@
 // The 2bee.3d tab's pure half (web/src/print3d/model.ts, bridges.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EMPTY_JOB, finishAt, syncSlots, jobBody, plateFp, saveBody, splitShells, waitingReason, withoutRow, withQty, writeBinaryStl, type JobState } from '../src/print3d/model.ts';
+import { EMPTY_JOB, finishAt, syncSlots, jobBody, plateFp, saveBody, splitShells, supportOn, waitingReason, withoutRow, withQty, writeBinaryStl, type JobState } from '../src/print3d/model.ts';
 import { bridgesForStorage, cleanUrl, readBridges, BRIDGES_KEY, client } from '../src/print3d/bridges.ts';
 
 function cube(ox: number): number[] {
@@ -155,4 +155,21 @@ test('remaining time in hours and minutes', () => {
   assert.equal(hoursMin(0), '0 min');
   assert.equal(hoursMin(null), '–');
   assert.equal(hoursMin(-5), '–');
+});
+
+test('supportOn: job-wide or a part on the plate turns it on; parts on other plates do not count', () => {
+  const j = (ov: Record<string, string>, own?: Record<string, string>, plate = 1): JobState => ({
+    ...job,
+    overrides: ov,
+    objects: [{ ...job.objects[0], plate, ...(own ? { overrides: own } : {}) }],
+  });
+  assert.equal(supportOn(j({}), 1), false);
+  assert.equal(supportOn(j({ enable_support: '1' }), 1), true);
+  assert.equal(supportOn(j({ enable_support: 'true' }), 1), true);
+  assert.equal(supportOn(j({ enable_support: '0' }), 1), false);
+  assert.equal(supportOn(j({}, { enable_support: '1' }), 1), true);
+  // PLANT: the part with support sits on plate 2, so plate 1 has none
+  assert.equal(supportOn(j({}, { enable_support: '1' }, 2), 1), false);
+  // every part on the plate turns it off: the job-wide '1' does not reach them
+  assert.equal(supportOn(j({ enable_support: '1' }, { enable_support: '0' }), 1), false);
 });

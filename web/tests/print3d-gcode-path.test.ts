@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { GcodeParseError, PATH_KINDS, layerRange, parseGcode, type PathKind, type Toolpath } from '../src/print3d/gcodePath.ts';
+import { GcodeParseError, PATH_KINDS, featureKind, layerRange, parseGcode, type PathKind, type Toolpath } from '../src/print3d/gcodePath.ts';
 import { parseScad } from '../src/cad/scad';
 import { meshScene } from '../src/cad/mesh';
 import { writeBinaryStl } from '../src/print3d/model.ts';
@@ -183,4 +183,12 @@ test('REAL FILE: the pot saucer sliced by 2bee.fdm parses to the layers, extrusi
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("OrcaSlicer's 'Overhang wall' is drawn as outer wall, and support stays support", () => {
+  // Seen in a real Orca slice of the ceiling hook, 2026-11-29: 24 'Overhang wall' blocks fell to 'other'.
+  assert.equal(featureKind('Overhang wall'), 'outer');
+  assert.equal(featureKind('Support'), 'support');
+  assert.equal(featureKind('Support interface'), 'support');
+  assert.equal(featureKind('Wobble'), null);
 });

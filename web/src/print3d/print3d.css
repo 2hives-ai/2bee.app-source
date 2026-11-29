@@ -129,6 +129,7 @@
 .p3d-viewmode { position: absolute; top: 10px; left: 10px; display: flex; border: 1px solid var(--color-border); border-radius: var(--radius-default); overflow: hidden; background: var(--color-bg-card); }
 .p3d .p3d-viewmode button { border: 0; border-radius: 0; padding: 4px 12px; background: transparent; color: var(--color-text-muted); }
 .p3d .p3d-viewmode button[aria-pressed='true'] { background: var(--color-bg-deep); color: var(--color-text-high); box-shadow: inset 0 -2px 0 var(--color-amber); }
+.p3d-viewhint { position: absolute; top: 10px; left: 150px; right: 10px; padding: 4px 10px; border-radius: var(--radius-default); background: var(--color-bg-card); color: var(--color-text-high); font-size: var(--type-caption); pointer-events: none; }
 .p3d-layerbar { position: absolute; left: 10px; right: 10px; bottom: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 6px 10px; border-radius: var(--radius-default); background: var(--color-bg-card); color: var(--color-text-high); font-size: var(--type-caption); }
 .p3d-layerbar input[type='range'] { flex: 1 1 200px; accent-color: var(--color-amber); }
 .p3d-layernum { font-variant-numeric: tabular-nums; min-width: 15ch; }
