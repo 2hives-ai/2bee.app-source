@@ -1,0 +1,6 @@
+cache-control: no-cache
+content-security-policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://2bee-farm.auth.ap-southeast-2.amazoncognito.com https://api.2bee.farm https://two-bee-app-docs-696616821268.s3.ap-southeast-2.amazonaws.com http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'; base-uri 'self'; form-action 'self';
+referrer-policy: strict-origin-when-cross-origin
+strict-transport-security: max-age=31536000; includeSubDomains
+x-content-type-options: nosniff
+x-frame-options: DENY
