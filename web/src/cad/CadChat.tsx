@@ -29,6 +29,7 @@ import {
   readReply,
   STALE_FAILURE,
   withReference,
+  withSelection,
   type AskConfig,
   type Bounds,
 } from './ask';
@@ -95,7 +96,7 @@ export interface CadChatProps {
   /** A request sent on the user's behalf (the gates' "Fix with AI"); each new nonce sends once. */
   autoAsk?: { nonce: number; text: string } | null;
   /** A part reference from a click on the 3D view; each new nonce is added to the prompt once, NOT sent. */
-  insert?: { nonce: number; text: string } | null;
+  insert?: { nonce: number; text: string; replace?: string } | null;
 }
 
 export function CadChat({ source, scad, onApply, onUndo, cfg, onPatch, autoAsk = null, insert = null }: CadChatProps) {
@@ -282,7 +283,7 @@ export function CadChat({ source, scad, onApply, onUndo, cfg, onPatch, autoAsk =
   useEffect(() => {
     if (!insert || insert.nonce === lastInsert.current) return;
     lastInsert.current = insert.nonce;
-    setPrompt((p) => withReference(p, insert.text));
+    setPrompt((p) => (insert.replace !== undefined ? withSelection(p, insert.replace, insert.text) : withReference(p, insert.text)));
     promptBox.current?.focus();
   }, [insert]);
 

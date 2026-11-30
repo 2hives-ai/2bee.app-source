@@ -313,6 +313,9 @@ export interface PrimitiveNode {
   kind: 'primitive';
   params: PrimitiveParams;
   line: number;
+  /** The used/included file this primitive's statement is in; absent = the open file. `line` is a line of THAT file.
+   *  (2026-11-30: a pick said "line 205" and nobody could tell which file's line 205.) */
+  file?: string;
 }
 
 export interface TransformNode {
@@ -3373,6 +3376,7 @@ class Evaluator {
     if (PRIMITIVES.has(name)) {
       const node = this.primitive(s, env);
       if (node) {
+        if (this.origin) node.file = this.origin.path;
         this.countNode(s.line);
         sink.push(node);
       }

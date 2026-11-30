@@ -486,6 +486,16 @@ export const FORBIDDEN_CONSTRUCTS: readonly string[] = [
  * prompt. The same reference twice in a row is added once: a double-click
  * re-centre is two clicks on the same point.
  */
+/**
+ * The prompt after a selection changed: the previous selection text `prev` is REPLACED by `next` where it still
+ * stands in the prompt (Ctrl+click removing a solid takes it out of the text too); otherwise `next` is appended.
+ * An empty `next` removes `prev`.
+ */
+export function withSelection(prompt: string, prev: string, next: string): string {
+  if (prev && prompt.includes(prev)) return prompt.replace(prev, next).replace(/ {2,}/g, ' ');
+  return next ? withReference(prompt, next) : prompt;
+}
+
 export function withReference(prompt: string, ref: string): string {
   if (prompt.trimEnd().endsWith(ref)) return prompt;
   const head = prompt.trimEnd();
@@ -2120,7 +2130,7 @@ export interface AskPanelProps {
   /** Injected in tests. `navigator.onLine` in the product. */
   online?: boolean;
   /** A part reference from a click on the 3D view; each new nonce is added to the prompt once. */
-  insert?: { nonce: number; text: string } | null;
+  insert?: { nonce: number; text: string; replace?: string } | null;
   /** The design's library host and path, so its `use`/`include` resolve when the reply is checked. */
   scad?: ScadOptions;
 }
@@ -2207,7 +2217,7 @@ export function AskPanel({
   useEffect(() => {
     if (!insert || insert.nonce === lastInsert.current) return;
     lastInsert.current = insert.nonce;
-    setState((old) => askReducer(old, { t: 'prompt', text: withReference(old.prompt, insert.text) }));
+    setState((old) => askReducer(old, { t: 'prompt', text: insert.replace !== undefined ? withSelection(old.prompt, insert.replace, insert.text) : withReference(old.prompt, insert.text) }));
   }, [insert]);
 
   /* Every decision — including whether anything is sent at all — is

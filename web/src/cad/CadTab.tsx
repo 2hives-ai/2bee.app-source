@@ -7,6 +7,7 @@ import {
   useDeferredValue,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import { leafReference, type MeshLeaf } from './mesh';
 import { FilesLine, designFiles } from './files';
 import { parseScad, sceneLines, type ScadResult, type SceneLine } from './scad';
 import { meshScene } from './mesh';
@@ -1293,7 +1294,9 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
   const [cadAutoAsk, setCadAutoAsk] = useState<{ nonce: number; text: string } | null>(null);
   /* Founder 2026-11-13: click a part in the 3D view and a reference to it lands in
    * the AI prompt, so "make THIS thicker" names one item. Added to the prompt, never sent. */
-  const [cadPick, setCadPick] = useState<{ nonce: number; text: string } | null>(null);
+  const [cadPick, setCadPick] = useState<{ nonce: number; text: string; replace?: string } | null>(null);
+  /** The selection text last put into the prompt, so the next selection replaces it rather than piling up. */
+  const selText = useRef('');
   /* Founder 2026-11-13: "when I click new clear up the AI history". The chat is
    * remounted with a new key: messages, prompt and any request in flight go. */
   const [chatKey, setChatKey] = useState(0);
@@ -1497,6 +1500,18 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
     return subscribeHandoff(acceptDesign);
   }, [acceptDesign]);
 
+
+  const onSelectLeaves = useCallback(
+    (leaves: MeshLeaf[]) => {
+      const text = leaves.map(leafReference).join(' ');
+      const replace = selText.current;
+      selText.current = text;
+      if (!text && !replace) return;
+      setCadPick({ nonce: Date.now(), text, replace });
+      if (text && view !== 'chat') patch({ tab: 'ask' });
+    },
+    [view, patch],
+  );
 
   const onPickPart = useCallback(
     (p: PartPick) => {
@@ -2364,6 +2379,7 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
               initialCamera={opened?.camera ?? null}
               onCameraChange={onCameraChange}
               onPickPart={onPickPart}
+              onSelectLeaves={onSelectLeaves}
             />
           </div>
         </div>
@@ -2678,6 +2694,7 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
               initialCamera={opened?.camera ?? null}
               onCameraChange={onCameraChange}
               onPickPart={onPickPart}
+              onSelectLeaves={onSelectLeaves}
             />
           </div>
           {/* 🔴 THE SAVE PANEL IS NO LONGER PARKED HERE. It was a permanent

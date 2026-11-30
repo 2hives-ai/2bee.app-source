@@ -317,7 +317,35 @@ export type MeshPlant =
 
 export const MESH_PLANTS: MeshPlant[] = ['drop-face', 'duplicate-face', 'flip-face'];
 
+/**
+ * One basic solid as it was made, BEFORE any boolean: a cube, cylinder, sphere, polyhedron or extrusion, already in
+ * world position. Founder 2026-11-30: "When I click on the object it puts the coordinates into ai, how about it
+ * highlights the whole cylinder, rectangle ... etc even I should able to add/remove selection with ctrl?" A click on
+ * the merged part is matched to the leaf whose own surface is nearest the click (`pickLeaf`), so "this cylinder" can
+ * be named with its file, line and sizes instead of a point on one big solid.
+ * ⚠ A subtracted solid (a hole's cylinder) is a leaf too: its surface is where the hole's wall is, so clicking a hole
+ * wall selects the cylinder that cut it. Leaves are capped (MAX_LEAVES / MAX_LEAF_TRIS); past the cap they are not
+ * recorded and `leavesTruncated` says so.
+ */
+export interface MeshLeaf {
+  label: string;
+  /** 1-based line of the statement that made it, in `file` (absent = the open file). */
+  line: number;
+  file?: string;
+  /** Sizes in the source's words, e.g. "d=5 h=50" or "size [48, 10, 39.5]". */
+  params: string;
+  /** Non-indexed triangles, 9 floats each, world frame. */
+  positions: Float32Array;
+  bounds: { min: Vec3; max: Vec3 };
+}
+
+export const MAX_LEAVES = 4000;
+export const MAX_LEAF_TRIS = 400_000;
+
 export interface MeshResult {
+  /** Basic solids before booleans, for click-to-select. See {@link MeshLeaf}. */
+  leaves?: MeshLeaf[];
+  leavesTruncated?: boolean;
   parts: MeshPart[];
   issues: MeshIssue[];
   stats: {
@@ -4088,6 +4116,9 @@ function twoDimensionalRefusal(op: BooleanOp, dims: readonly OperandDim[], flatC
 
 class Mesher {
   issues: MeshIssue[] = [];
+  leaves: MeshLeaf[] = [];
+  leavesTruncated = false;
+  private leafTris = 0;
   booleansComputed = 0;
   booleansRefused = 0;
   private budget: Budget;
@@ -4166,10 +4197,35 @@ class Mesher {
       throw new CsgLimit(`the scene nests deeper than ${MAX_DEPTH} levels`, 'depth');
     }
     try {
-      return this.evalNodeInner(node, x, c);
+      const e = this.evalNodeInner(node, x, c);
+      if (e.solids.length && (node.kind === 'primitive' || (node.kind === 'group' && (node.label === 'linear_extrude' || node.label === 'rotate_extrude')))) {
+        this.recordLeaf(node, e);
+      }
+      return e;
     } finally {
       this.depth--;
     }
+  }
+
+  private recordLeaf(node: SceneNode, e: Evaluated): void {
+    if (this.leavesTruncated) return;
+    const tris: number[] = [];
+    for (const sd of e.solids) for (const p of sd.polys) for (let i = 1; i + 1 < p.v.length; i++) tris.push(...p.v[0], ...p.v[i], ...p.v[i + 1]);
+    const n = tris.length / 9;
+    if (!n) return;
+    if (this.leaves.length >= MAX_LEAVES || this.leafTris + n > MAX_LEAF_TRIS) { this.leavesTruncated = true; return; }
+    this.leafTris += n;
+    const min: Vec3 = [Infinity, Infinity, Infinity], max: Vec3 = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < tris.length; i += 3) for (let a = 0; a < 3; a++) { min[a] = Math.min(min[a], tris[i + a]); max[a] = Math.max(max[a], tris[i + a]); }
+    const prim = node.kind === 'primitive' ? node : null;
+    this.leaves.push({
+      label: prim ? prim.params.kind : node.kind === 'group' ? node.label : node.kind,
+      line: node.line,
+      ...(prim?.file ? { file: prim.file } : {}),
+      params: prim ? leafParams(prim.params) : '',
+      positions: Float32Array.from(tris),
+      bounds: { min, max },
+    });
   }
 
   /** The body of {@link evalNode}. Split out ONLY so the depth guard above has a
@@ -5424,6 +5480,8 @@ export function meshScene(
   }
 
   return {
+    leaves: mesher.leaves,
+    ...(mesher.leavesTruncated ? { leavesTruncated: true } : {}),
     parts,
     issues: mesher.issues,
     stats: {
@@ -5439,4 +5497,64 @@ export function meshScene(
     trustDetail,
     sourceDiagnostics,
   };
+}
+
+const r2 = (v: number) => Math.round(v * 100) / 100;
+
+/** A primitive's sizes in the words of the source. */
+export function leafParams(p: import('./scad').PrimitiveParams): string {
+  switch (p.kind) {
+    case 'cube': return `size [${p.size.map(r2).join(', ')}]${p.center ? ' center' : ''}`;
+    case 'sphere': return `r=${r2(p.r)}`;
+    case 'cylinder': return p.r1 === p.r2 ? `d=${r2(2 * p.r1)} h=${r2(p.h)}${p.center ? ' center' : ''}` : `d1=${r2(2 * p.r1)} d2=${r2(2 * p.r2)} h=${r2(p.h)}`;
+    case 'polyhedron': return `${p.points.length} points`;
+    default: return '';
+  }
+}
+
+function pointTriDist2(p: Vec3, a: Vec3, b: Vec3, c: Vec3): number {
+  // closest point on triangle (Ericson, Real-Time Collision Detection 5.1.5)
+  const ab = sub(b, a), ac = sub(c, a), ap = sub(p, a);
+  const d1 = dot(ab, ap), d2 = dot(ac, ap);
+  const d2sq = (q: Vec3) => dot(sub(p, q), sub(p, q));
+  if (d1 <= 0 && d2 <= 0) return d2sq(a);
+  const bp = sub(p, b), d3 = dot(ab, bp), d4 = dot(ac, bp);
+  if (d3 >= 0 && d4 <= d3) return d2sq(b);
+  const vc = d1 * d4 - d3 * d2;
+  if (vc <= 0 && d1 >= 0 && d3 <= 0) { const v = d1 / (d1 - d3); return d2sq([a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]]); }
+  const cp = sub(p, c), d5 = dot(ab, cp), d6 = dot(ac, cp);
+  if (d6 >= 0 && d5 <= d6) return d2sq(c);
+  const vb = d5 * d2 - d1 * d6;
+  if (vb <= 0 && d2 >= 0 && d6 <= 0) { const w = d2 / (d2 - d6); return d2sq([a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]]); }
+  const va = d3 * d6 - d5 * d4;
+  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) { const w = (d4 - d3) / (d4 - d3 + (d5 - d6)); return d2sq([b[0] + w * (c[0] - b[0]), b[1] + w * (c[1] - b[1]), b[2] + w * (c[2] - b[2])]); }
+  const den = 1 / (va + vb + vc), v = vb * den, w = vc * den;
+  return d2sq([a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w]);
+}
+
+/**
+ * The leaf whose OWN surface is nearest a clicked point, within `tolMm` (default 0.5). A click on the merged part
+ * lands on the surface of exactly the solid that made that face (a hole's wall is its cutting cylinder's surface), so
+ * the nearest leaf surface is that solid. Returns its index, or -1 when none is within the tolerance (then the click
+ * is reported as a point only, never matched to a guess).
+ */
+export function pickLeaf(leaves: readonly MeshLeaf[], p: Vec3, tolMm = 0.5): number {
+  let best = -1, bestD = tolMm * tolMm;
+  leaves.forEach((l, i) => {
+    const { min, max } = l.bounds;
+    if (p[0] < min[0] - tolMm || p[1] < min[1] - tolMm || p[2] < min[2] - tolMm || p[0] > max[0] + tolMm || p[1] > max[1] + tolMm || p[2] > max[2] + tolMm) return;
+    const t = l.positions;
+    for (let k = 0; k < t.length; k += 9) {
+      const d = pointTriDist2(p, [t[k], t[k + 1], t[k + 2]], [t[k + 3], t[k + 4], t[k + 5]], [t[k + 6], t[k + 7], t[k + 8]]);
+      if (d < bestD) { bestD = d; best = i; }
+    }
+  });
+  return best;
+}
+
+/** The text a selected leaf puts into an AI prompt: what it is, where it is written, its sizes and where it sits. */
+export function leafReference(l: MeshLeaf): string {
+  const f = (v: number) => (Math.round(v * 10) / 10).toString();
+  const where = l.file ? `line ${l.line} of ${l.file}` : `line ${l.line}`;
+  return `[${l.label} at ${where}${l.params ? `, ${l.params}` : ''}, spans x ${f(l.bounds.min[0])}..${f(l.bounds.max[0])} y ${f(l.bounds.min[1])}..${f(l.bounds.max[1])} z ${f(l.bounds.min[2])}..${f(l.bounds.max[2])} mm]`;
 }

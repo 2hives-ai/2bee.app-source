@@ -31,6 +31,7 @@
 // reason: `web/src/styles.css` keeps no palette of its own, so a hex literal
 // here would be a second copy of a value this app deliberately stopped holding.
 
+import { pickLeaf, type MeshLeaf } from './mesh';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { dragMode } from '../view3d/mouse';
@@ -182,6 +183,13 @@ export interface CadPreviewProps {
    * point that is not on the object would send the model a fake location.
    */
   onPickPart?: (pick: PartPick) => void;
+  /**
+   * Click-to-select (founder 2026-11-30: "highlights the whole cylinder, rectangle ... etc even I should able to
+   * add/remove selection with ctrl"). A click selects the basic solid whose own surface the click is on
+   * (`pickLeaf`), highlighted whole; Ctrl/Cmd+click adds or removes; a click on empty space clears. Called with the
+   * full selection after every change. When the click matches no solid, `onPickPart` gets the point as before.
+   */
+  onSelectLeaves?: (leaves: MeshLeaf[]) => void;
   /**
    * OpenSCAD's `view/showAxes`. Draws the origin cross AND the corner gizmo —
    * `GLView.cc:196`, `:225` and `:198` all gate on this one flag.
@@ -666,6 +674,7 @@ export function CadPreview({
   onCameraChange,
   partHues = false,
   onPickPart,
+  onSelectLeaves,
 }: CadPreviewProps) {
   const host = useRef<HTMLDivElement>(null);
   /* 🔴 THE CALLBACK GOES THROUGH A REF, and this is not ceremony. The setup
@@ -685,6 +694,12 @@ export function CadPreview({
   }, [onPickPart]);
   const partsNow = useRef(result.parts);
   partsNow.current = result.parts;
+  const leavesNow = useRef<MeshLeaf[]>(result.leaves ?? []);
+  leavesNow.current = result.leaves ?? [];
+  const selectOut = useRef(onSelectLeaves);
+  selectOut.current = onSelectLeaves;
+  /** Indices into `leavesNow` that are selected; reset whenever the mesh is rebuilt (the indices change with it). */
+  const selected = useRef<Set<number>>(new Set());
   const kit = useRef<{
     renderer?: THREE.WebGLRenderer;
     scene?: THREE.Scene;
@@ -1277,6 +1292,33 @@ export function CadPreview({
       )[0];
       const part = hit ? partsNow.current.find((p) => `part:${p.id}` === hit.object.name) : undefined;
       dom.setAttribute('data-pick', part ? part.id : 'none');
+      const add = e.ctrlKey || e.metaKey;
+      if (selectOut.current) {
+        const leaves = leavesNow.current;
+        const idx = hit && part ? pickLeaf(leaves, [hit.point.x, hit.point.y, hit.point.z]) : -1;
+        const sel = selected.current;
+        if (idx >= 0 || !add) {
+          if (idx < 0) sel.clear();
+          else if (add) { if (sel.has(idx)) sel.delete(idx); else sel.add(idx); }
+          else { sel.clear(); sel.add(idx); }
+          for (const o of scene.children.filter((c) => c.name.startsWith('sel:'))) {
+            scene.remove(o);
+            (o as THREE.Mesh).geometry.dispose();
+            ((o as THREE.Mesh).material as THREE.Material).dispose();
+          }
+          for (const i of sel) {
+            const g = new THREE.BufferGeometry();
+            g.setAttribute('position', new THREE.BufferAttribute(leaves[i].positions, 3));
+            const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: 0x2f8cff, transparent: true, opacity: 0.45, depthTest: false, side: THREE.DoubleSide }));
+            m.name = `sel:${i}`;
+            m.renderOrder = 998;
+            scene.add(m);
+          }
+          dom.setAttribute('data-selected', String(sel.size));
+          selectOut.current([...sel].map((i) => leaves[i]));
+          if (idx >= 0) return;
+        }
+      }
       if (!hit || !part) return;
       /* A dot where the click landed. It is not a part, so it is never picked or
        * re-centred on, and the mesh rebuild removes it: after a change the old
@@ -1704,6 +1746,10 @@ export function CadPreview({
 
     for (const d of kit.current.dispose) d();
     kit.current.dispose = [];
+    if (selected.current.size) {
+      selected.current.clear();
+      selectOut.current?.([]);
+    }
     for (const o of [...scene.children]) {
       if ((o as THREE.Object3D & { isLight?: boolean }).isLight) continue;
       if (o === key.target) continue;
