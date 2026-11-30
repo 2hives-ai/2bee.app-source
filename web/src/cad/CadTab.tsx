@@ -1501,6 +1501,18 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
   }, [acceptDesign]);
 
 
+  /** Open another file of the loaded design (same library) and, when `prompt` is not empty, ask the AI there. */
+  const openFileAndAsk = useCallback(
+    (path: string, prompt: string) => {
+      const source = library.files.get(path);
+      if (source === undefined) return;
+      acceptDesign({ id: path, title: path.split('/').pop() || path, path, source, files: Object.fromEntries(library.files) });
+      selText.current = '';
+      if (prompt.trim()) setCadAutoAsk({ nonce: Date.now(), text: prompt });
+    },
+    [library, acceptDesign],
+  );
+
   const onSelectLeaves = useCallback(
     (leaves: MeshLeaf[]) => {
       const text = leaves.map(leafReference).join(' ');
@@ -2247,8 +2259,11 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
           onPatch={patchAsk}
           autoAsk={cadAutoAsk}
           insert={cadPick}
+          onOpenFile={openFileAndAsk}
         />
         <div className="cad-simple-view">
+          {/* the Files line in the chat view too (founder 2026-11-30: it existed only in the code view) */}
+          <FilesLine files={designFiles(selfPath, src, parsed.reads, library.files)} onOpen={(path) => openFileAndAsk(path, '')} />
           <div className="cad-simple-bar">
             {saveShowing ? (
               <QuickSave
@@ -2554,11 +2569,7 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
       {/* ---- which files this design is (founder 2026-11-30: "where can I see the file(s) I am working on?") ---- */}
       <FilesLine
         files={designFiles(selfPath, src, parsed.reads, library.files)}
-        onOpen={(path) => {
-          const source = library.files.get(path);
-          if (source === undefined) return;
-          acceptDesign({ id: path, title: path.split('/').pop() || path, path, source, files: Object.fromEntries(library.files) });
-        }}
+        onOpen={(path) => openFileAndAsk(path, '')}
       />
       {/* ---- what a menu command answered, or refused ---------------------- */}
       {report ? (

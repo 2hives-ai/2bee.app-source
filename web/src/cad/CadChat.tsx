@@ -50,10 +50,29 @@ type Msg =
       undoText?: string;
       /** An answer's suggested change, offered as "Apply this". */
       proposal?: string;
+      /** The selection is drawn in another file: open it and send this prompt there. */
+      openFile?: { path: string; prompt: string };
       applied: boolean;
     };
 
 type NewMsg = Msg extends infer M ? (M extends Msg ? Omit<M, 'id'> : never) : never;
+
+/**
+ * A selection reference that names a file other than `selfPath` ("[cube at line 268 of a/b.scad, ...]", see
+ * mesh.ts leafReference). Returns that file and the prompt to send once it is open: the "of <file>" dropped (it is the
+ * open file then) and the "spans ..." dropped (those coordinates are in the CALLING file's frame, not this one's).
+ * Several files named: the first. Null when every reference is in the open file (or there is none).
+ */
+export function selectionElsewhere(prompt: string, selfPath: string): { path: string; prompt: string } | null {
+  const files = [...prompt.matchAll(/\[[^\]]*? at line \d+ of ([^,\]]+)[,\]]/g)].map((m) => m[1].trim()).filter((f) => f !== selfPath);
+  if (!files.length) return null;
+  const path = files[0];
+  const esc = path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const rewritten = prompt
+    .replace(new RegExp(` of ${esc}(?=[,\\]])`, 'g'), '')
+    .replace(/, spans x [^\]]*? mm\]/g, ']');
+  return { path, prompt: rewritten };
+}
 
 const mm = (n: number) => (Math.round(n * 10) / 10).toString();
 function sizeOf(b: Bounds | null): string | null {
@@ -95,11 +114,13 @@ export interface CadChatProps {
   onPatch: (patch: Partial<AskConfig>) => void;
   /** A request sent on the user's behalf (the gates' "Fix with AI"); each new nonce sends once. */
   autoAsk?: { nonce: number; text: string } | null;
+  /** Open another file of this design in the editor and send `prompt` there (see `elsewhere`). */
+  onOpenFile?: (path: string, prompt: string) => void;
   /** A part reference from a click on the 3D view; each new nonce is added to the prompt once, NOT sent. */
   insert?: { nonce: number; text: string; replace?: string } | null;
 }
 
-export function CadChat({ source, scad, onApply, onUndo, cfg, onPatch, autoAsk = null, insert = null }: CadChatProps) {
+export function CadChat({ source, scad, onApply, onUndo, cfg, onPatch, autoAsk = null, insert = null, onOpenFile }: CadChatProps) {
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [prompt, setPrompt] = useState('');
   const [busy, setBusy] = useState(false);
@@ -202,6 +223,23 @@ export function CadChat({ source, scad, onApply, onUndo, cfg, onPatch, autoAsk =
   const send = async (text: string) => {
     const ask = text.trim();
     if (!ask || busy) return;
+    // Founder 2026-11-30: "remove [cube at line 268 of 2bee_cnc_machine/cnc_limit_switch_bracket_3d.scad ...]" came
+    // back unchanged, because that cube is in a file the AI cannot edit from here. Say so BEFORE asking, and offer to
+    // open the file the selection is in and ask there.
+    const other = selectionElsewhere(ask, scad?.path ?? '');
+    if (other) {
+      push({ role: 'user', text: ask });
+      setPrompt('');
+      push({
+        role: 'ai',
+        tone: 'bad',
+        text: `What you selected is drawn in ${other.path}, not in the file open here${scad?.path ? ` (${scad.path})` : ''}. The AI can change only the open file, so it would come back unchanged. Nothing was asked.`,
+        notes: [],
+        applied: false,
+        ...(onOpenFile ? { openFile: { path: other.path, prompt: other.prompt } } : {}),
+      });
+      return;
+    }
     if (isQuestion(ask)) {
       push({ role: 'user', text: ask });
       setPrompt('');
@@ -377,6 +415,11 @@ export function CadChat({ source, scad, onApply, onUndo, cfg, onPatch, autoAsk =
                   <summary>Details</summary>
                   {m.detail}
                 </details>
+              ) : null}
+              {m.openFile && onOpenFile ? (
+                <button type="button" className="cad-chat-undo" data-testid="cad-chat-open-file" disabled={busy} onClick={() => onOpenFile(m.openFile!.path, m.openFile!.prompt)}>
+                  Open {m.openFile.path.split('/').pop()} and ask there
+                </button>
               ) : null}
               {m.proposal ? (
                 <button type="button" className="cad-chat-undo" data-testid="cad-chat-apply" disabled={busy} onClick={() => void send(m.proposal!)}>
