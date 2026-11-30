@@ -11,6 +11,7 @@ import {
   bbox,
   checkLayout,
   contactArea,
+  edgeReach,
   footprintOf,
   layFlat,
   plateFromArea,
@@ -281,3 +282,21 @@ function bracketSmall(i: number): number[] {
   const s = 0.2 + (i % 4) * 0.03;
   return prism([[0, 0], [159.3 * s, 0], [159.3 * s, 88.34 * s], [0, 10 * s]], 10);
 }
+
+test('edgeReach: the preset brim (5 mm + 0.1 gap) + 1; no brim and no skirt is 1; skirt wins when wider', () => {
+  assert.equal(edgeReach({}), 6.1);
+  assert.equal(edgeReach({ brim_type: 'no_brim' }), 1);
+  assert.equal(edgeReach({ brim_type: 'outer_only', brim_width: '8', brim_object_gap: '0' }), 9);
+  assert.equal(edgeReach({ brim_type: 'no_brim', skirt_loops: '2', skirt_distance: '3' }), 5);
+});
+
+test('arrange with the brim margin keeps every part, and so its brim, off the plate edge (9 hooks, 2026-11-30)', () => {
+  const fps = Array.from({ length: 9 }, () => footprintOf(F(box(0, 0, 0, 80, 51, 80))));
+  const margin = edgeReach({});
+  const a = arrange(fps, PLATE, { gap: 5, margin });
+  const inset = { x0: margin, y0: margin, x1: 256 - margin, y1: 256 - margin };
+  assert.deepEqual(checkLayout(fps, a.placed, inset, 5), []);
+  // plant: the old 2 mm margin puts an outline inside the brim band, and the inset check says so
+  const old = arrange(fps, PLATE, { gap: 5 });
+  assert.ok(checkLayout(fps, old.placed, inset, 5).some((m) => /outside plate/.test(m)), 'the 2 mm layout should breach the brim band');
+});

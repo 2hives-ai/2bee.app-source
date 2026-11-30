@@ -298,9 +298,20 @@ test('vendored files match the pnp source they name', (t) => {
     const src = fs.readFileSync(path.join(PNP, m + '.js'));
     assert.equal(createHash('sha256').update(src).digest('hex'), rec, `${m}.js in pnp's tree has moved since it was vendored: re-vendor`);
     // and the vendored body IS that source, apart from the header and the require paths
-    const body = v.split('\n').slice(3).join('\n').replace(/require\('\.\/(jobs|beds)\.cjs'\)/g, "require('./$1')");
+    const body = v.split('\n').slice(3).join('\n').replace(/require\('\.\/(jobs|beds)\.cjs'\)/g, "require('./$1')")
+      .replace("const SET_RE = /^([a-z0-9_]+)=([\\w .,%\\/@+()-]*)$/;", "const SET_RE = /^([a-z0-9_]+)=([\\w .,%\\/@+-]*)$/;"); // documented edit: ( ) for support_type 'tree(auto)'
     assert.equal(body, src.toString('utf8'), `${m}.cjs differs from the source beyond the documented edits`);
   }
+});
+
+test('every allow-listed enum value passes the bridge override filter (support_type tree(auto) was refused, 2026-11-30)', async () => {
+  const require = (await import('node:module')).createRequire(import.meta.url);
+  const { setOk } = require('./jobs.cjs'); const A = require('./allowlist.cjs');
+  const bad = [];
+  for (const [k, spec] of Object.entries(A.TABLE)) for (const v of spec.values || []) if (!setOk(k, String(v))) bad.push(k + '=' + v);
+  assert.deepEqual(bad, []);
+  assert.equal(setOk('support_type', 'tree(auto)'), true);
+  assert.equal(setOk('support_type', 'tree(auto);rm'), false); // ; still refused
 });
 
 const haveFdm = () => fs.existsSync(REAL_FDM) && fs.existsSync(MACHINE);

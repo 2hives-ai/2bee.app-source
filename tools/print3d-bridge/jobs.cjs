@@ -1,6 +1,6 @@
 // VENDORED from pnp's 2bee.3d: /home/gbacs/build/web-slicer/jobs.js.js at commit 65227d3 (unchanged vs HEAD on 2026-10-15).
 // Source sha256: c74b768f296e14796cdcf15565f1a4c4843aa67aeca3ef895775bb53da99c9de
-// Only edits: this 3-line header and require('./x') -> require('./x.cjs'). Re-vendor rather than edit; see README.md.
+// Only edits: this 3-line header, require('./x') -> require('./x.cjs'), and SET_RE allows ( ) (2bee_app 2026-11-30: 'tree(auto)' was refused). Re-vendor rather than edit; see README.md.
 'use strict';
 // jobs.js (M1, server side): the print-job model of the web slicer and everything about it that is not HTTP.
 //
@@ -225,7 +225,7 @@ function cleanTilt(t, i) {
   return r[0] || r[1] ? r : null;
 }
 const ID_RE = /^[a-z0-9][a-z0-9_-]{2,60}$/;
-const SET_RE = /^([a-z0-9_]+)=([\w .,%\/@+-]*)$/;
+const SET_RE = /^([a-z0-9_]+)=([\w .,%\/@+()-]*)$/;
 const setOk = (k, v) => /^[a-z0-9_]+$/.test(k) && SET_RE.test(k + '=' + v);
 const SLOT_RE = /^(ams\d+-[1-4]|ext)$/;
 const safeName = (s) => path.basename(String(s || 'model.stl')).replace(/[^\w.\- ]/g, '_').slice(0, 80) || 'model.stl';

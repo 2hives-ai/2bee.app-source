@@ -19,13 +19,14 @@ const CLEAN: PrintGateInput = {
   checklistTicked: true,
   engine: { name: '2bee.fdm (this app’s own engine)', printed: false },
   calibrationAck: true,
+  support: { kind: 'off' },
 };
 const state = (i: PrintGateInput, id: string) => printGates(i).find((g) => g.id === id)!.state;
 
 test('a clean plate passes every gate and may upload', () => {
   const g = printGates(CLEAN);
   assert.deepEqual(g.map((x) => [x.id, x.state]), [
-    ['parts', 'PASS'], ['sliced', 'PASS'], ['engine', 'PASS'], ['fit', 'PASS'], ['filament', 'PASS'], ['bridge', 'PASS'], ['code', 'PASS'], ['checklist', 'PASS'],
+    ['parts', 'PASS'], ['sliced', 'PASS'], ['engine', 'PASS'], ['support', 'PASS'], ['fit', 'PASS'], ['filament', 'PASS'], ['bridge', 'PASS'], ['code', 'PASS'], ['checklist', 'PASS'],
   ]);
   assert.equal(mayUpload(g), true);
 });
@@ -50,6 +51,10 @@ test('PLANT: each defect fails its own gate and keeps Upload off', () => {
     ['bridge', { printer: { kind: 'done', reachable: false, haveCode: true, printer: '192.168.50.151' } }],
     ['code', { printer: { kind: 'done', reachable: true, haveCode: false, printer: '192.168.50.151' } }],
     ['checklist', { checklistTicked: false }],
+    // founder 2026-11-30: support fused to the part. Contact measured on the G-code, and a zero top gap.
+    ['support', { support: { kind: 'done', topGap: 0.2, points: 191, checked: 281661, areaMm2: 16, where: [{ x: 104.2, y: 102.5, z: 0.2 }], zRange: [0.2, 0.2] } }],
+    ['support', { support: { kind: 'done', topGap: 0, points: 0, checked: 0, areaMm2: 0, where: [], zRange: null } }],
+    ['support', { support: { kind: 'error', why: 'G-code line 9: arc with no I/J' } }],
     // The printer says the spool changed and the app still holds the old one (sync pending or failed).
     ['filament', { reported: [{ id: 'ams1-1', type: 'PLA' }] }],
     // The printer reports the part's slot empty while the app still holds PETG.
@@ -120,4 +125,11 @@ test('filament: agreeing with the printer passes and says so; a slot the printer
   assert.match(hand.why, /declared by you/);
   const bad = printGates({ ...CLEAN, reported: [{ id: 'ams1-1', type: 'PLA' }] }).find((g) => g.id === 'filament')!;
   assert.match(bad.why, /printer reports PLA in AMS 1 slot 1, the app holds PETG/);
+});
+
+test('support gate: PASS only for no support or support with no contact; not read yet is PENDING', () => {
+  assert.equal(state({ ...CLEAN, support: { kind: 'done', topGap: 0.2, points: 0, checked: 11371, areaMm2: 0, where: [], zRange: null } }, 'support'), 'PASS');
+  assert.equal(state({ ...CLEAN, support: { kind: 'reading' } }, 'support'), 'PENDING');
+  assert.equal(state({ ...CLEAN, support: undefined }, 'support'), 'PENDING');
+  assert.equal(mayUpload(printGates({ ...CLEAN, support: { kind: 'reading' } })), false);
 });

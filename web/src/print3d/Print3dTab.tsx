@@ -83,11 +83,13 @@ import {
 } from './model';
 import { oneNozzleZones, PlateView, type PlatePart } from './PlateView';
 import { KIND_COLOR, KIND_LABEL, PATH_KINDS, parseGcode, type Toolpath } from './gcodePath';
+import { gcodeSupportCfg, supportContact, type GcodeSupportCfg } from './supportGap';
 import {
   arrange,
   bbox,
   checkLayout,
   contactArea,
+  edgeReach,
   footprintOf,
   layFlat,
   plateFromArea,
@@ -100,7 +102,7 @@ import {
 } from './layout3d';
 import { PrinterCard, type PrinterCardState } from './PrinterCard';
 import { plateKey } from './startGate';
-import { assignSlots, mayUpload, printGates } from './printGates';
+import { assignSlots, mayUpload, printGates, type PrintGateInput } from './printGates';
 import { GatesPanel } from '../gates/GatesPanel';
 import { fetchTransport, readAskConfig, readReply } from '../cad/ask';
 import { thumbDataUrl } from './thumb';
@@ -136,6 +138,8 @@ const STATUS_TEXT: Record<PlateStatus, string> = { slicing: 'Slicing…', curren
 const DEFAULT_PROCESS = '0.20mm Standard @BBL X2D';
 /** mm between parts when this tab arranges them. */
 const GAP = 5;
+/** Closest the packer may put two parts when 5 mm needs another plate, mm. Brims of neighbours merge either way. */
+const GAP_MIN = 4;
 
 let uidN = 0;
 let gidN = 0;
@@ -331,8 +335,19 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
         const t = tris.current.get(j.files[o.file]?.sha256 ?? '');
         return t && t.length ? footprintOf(t) : { w: NaN, d: NaN };
       });
-      const a = arrange(fps, plate, { gap: GAP });
-      const bad = checkLayout(fps, a.placed, plate, GAP);
+      // the brim/skirt band around each part must stay on the plate too (edgeReach); the check uses the same inset plate
+      const margin = Math.max(2, edgeReach(j.overrides));
+      // The packer is greedy. When the first try needs more than one plate, try harder before adding a plate (founder
+      // 2026-11-30, 17 hooks: 16 + 1 at 5 mm / 15 deg; 17 on one plate at 4 mm / 5 deg). Fewest plates wins, then the
+      // wider gap. The gap never goes below GAP_MIN, and checkLayout below re-measures at the gap actually used.
+      let a = arrange(fps, plate, { gap: GAP, margin }), gap = GAP;
+      for (const v of [{ gap: GAP_MIN, step: 15 }, { gap: GAP, step: 5 }, { gap: GAP_MIN, step: 5 }]) {
+        if (a.plates <= 1) break;
+        const b = arrange(fps, plate, { gap: v.gap, margin, step: v.step });
+        if (b.plates < a.plates || (b.plates === a.plates && b.tooBig.length < a.tooBig.length)) { a = b; gap = v.gap; }
+      }
+      const inset = { x0: plate.x0 + margin, y0: plate.y0 + margin, x1: plate.x1 - margin, y1: plate.y1 - margin };
+      const bad = checkLayout(fps, a.placed, inset, gap);
       if (bad.length) return unplace(`the layout check refused the arrangement (${bad.slice(0, 3).join('; ')}).`);
       const objects = j.objects.map((o, i) => {
         const p = a.placed[i];
@@ -341,7 +356,7 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
       const tooBig = a.tooBig.map((t) => ({ index: t.index, name: baseName(j.files[j.objects[t.index].file]?.name ?? `part ${t.index + 1}`), reason: t.reason }));
       const n = j.objects.length - tooBig.length;
       const note =
-        `Arranged by this app: ${n} part${n === 1 ? '' : 's'} on ${a.plates} plate${a.plates === 1 ? '' : 's'}, ${GAP} mm apart, centred.` +
+        `Arranged by this app: ${n} part${n === 1 ? '' : 's'} on ${a.plates} plate${a.plates === 1 ? '' : 's'}, ${gap} mm apart, ${Math.round(margin * 10) / 10} mm from the plate edge for the brim, centred.` +
         (a.plates > 1 ? ` They do not fit on one plate, so ${a.plates} plates are used.` : '');
       setPlan({ tooBig, note });
       for (const k of Object.keys(platesRef.current).map(Number)) if (k > a.plates) setPlate(k, null);
@@ -363,6 +378,16 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
     },
     [autoArrange, rearrange, setJob],
   );
+
+  // A brim or skirt change moves the edge margin (edgeReach): this tab's layout is placed again so the band stays on the plate.
+  const reach = edgeReach(job.overrides);
+  const lastReach = useRef(reach);
+  useEffect(() => {
+    if (lastReach.current === reach) return;
+    lastReach.current = reach;
+    const j = jobRef.current;
+    if (j.layout === 'app' && j.objects.length) void relayout(j);
+  }, [reach, relayout]);
 
   /* ── background slicing, one plate at a time ─────────────────────────── */
   const runSlice = useCallback(async () => {
@@ -901,32 +926,37 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
    * The toolpath is read from THIS slice's G-code (GET /v1/gcode/<id>), fetched when "Sliced" is chosen. When it
    * cannot be fetched or parsed the view says so and draws nothing: never the mesh under the "Sliced" label. */
   const [view3d, setView3d] = useState<'model' | 'sliced'>('model');
-  const [tp, setTp] = useState<{ id: string; path: Toolpath | null; error: string | null } | null>(null);
+  const [tp, setTp] = useState<{ id: string; path: Toolpath | null; error: string | null; cfg?: GcodeSupportCfg } | null>(null);
   const [layerSel, setLayerSel] = useState<number | null>(null);
   const [showTravel, setShowTravel] = useState(false);
   const wantTp = useRef<string | null>(null);
   const slicedView = view3d === 'sliced' && !!r1;
   const tpHere = r1 && tp && tp.id === r1.id ? tp : null;
+  const supportHere = supportOn(job, showPlate);
+  // The G-code is read for every current slice, whichever view is shown: the support gate needs it. A preset can turn
+  // support on where the job does not say so, so the gate reads enable_support from the G-code itself (gcodeSupportCfg).
   useEffect(() => {
-    if (view3d !== 'sliced' || !r1 || wantTp.current === r1.id) return;
+    if (!r1 || wantTp.current === r1.id) return;
     const id = r1.id;
     wantTp.current = id;
     setTp({ id, path: null, error: null });
     setLayerSel(null);
     void (async () => {
-      let next: { id: string; path: Toolpath | null; error: string | null };
+      let next: { id: string; path: Toolpath | null; error: string | null; cfg?: GcodeSupportCfg };
+      let cfg: GcodeSupportCfg | undefined;
       try {
-        next = { id, path: parseGcode(await engine.text(`/v1/gcode/${id}`, 60000)), error: null };
+        const text = await engine.text(`/v1/gcode/${id}`, 60000);
+        cfg = gcodeSupportCfg(text);
+        next = { id, path: parseGcode(text), error: null, cfg };
       } catch (e) {
-        next = { id, path: null, error: msg(e) };
+        next = { id, path: null, error: msg(e), cfg };
       }
       if (wantTp.current === id) setTp(next);
     })();
-  }, [view3d, r1, engine]);
+  }, [r1, engine]);
   // Support exists only in the slice, so with support on the canvas opens on "Sliced" once a slice of this plate is
   // ready (founder 2026-11-29: "when the support is on in the 3d I would see the support in the 3d canvas"). Once per
   // time support is turned on: a later click on "Model" is kept, and turning support off and on again switches back.
-  const supportHere = supportOn(job, showPlate);
   const autoSliced = useRef(false);
   useEffect(() => {
     if (!supportHere) {
@@ -975,6 +1005,17 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
   }, [printerState.reported, slotsReply, engine]);
   const slicedBy = r1?.engine ? { name: engineName(r1.engine), printed: enginePrinted } : null;
   const [recheck, setRecheck] = useState(0);
+  const supportMeasure = useMemo((): PrintGateInput['support'] => {
+    if (!tpHere) return { kind: 'reading' };
+    // the header the slicer wrote says support is off: no support to check, even when the toolpath cannot be drawn
+    if (tpHere.cfg && !tpHere.cfg.enabled && (!tpHere.path || tpHere.path.kinds.support.pos.length === 0)) return { kind: 'off' };
+    if (tpHere.error) return { kind: 'error', why: tpHere.error };
+    if (!tpHere.path || !tpHere.cfg) return { kind: 'reading' };
+    const c = tpHere.cfg;
+    if (!c.enabled && tpHere.path.kinds.support.pos.length === 0) return { kind: 'off' };
+    const r = supportContact(tpHere.path, { lineWidth: c.lineWidth, topGap: c.topGap });
+    return { kind: 'done', topGap: c.topGap, ...r };
+  }, [tpHere]);
   const gates = printGates({
     parts: job.objects.length,
     plate: nums.length ? showPlate : null,
@@ -994,6 +1035,7 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
     checklistTicked: printerState.ticked,
     engine: slicedBy,
     calibrationAck: printerState.calibrated,
+    support: supportMeasure,
   });
   const firstBlock = gates.find((x) => x.state !== 'PASS');
   const [fixing, setFixing] = useState(false);

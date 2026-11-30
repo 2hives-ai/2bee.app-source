@@ -411,6 +411,25 @@ export interface Arrangement {
   plates: number;
 }
 
+/**
+ * How far the first layer reaches OUTSIDE a part's outline: brim (brim_object_gap + brim_width) or skirt
+ * (skirt_distance + loops x 0.5 mm line), whichever is wider, plus 1 mm. That band must stay on the plate:
+ * founder 2026-11-30, nine hooks arranged 2 mm from the edge, and 2bee.fdm refused the slice because the
+ * 5 mm brim reached x 257.94 on a 256 mm plate.
+ * Keys not in `overrides` take the X2D 0.4 process preset's values (fdm_process_common.json: brim_width 5,
+ * brim_object_gap 0.1, skirt_loops 0, skirt_distance 2). ⚠ A different process preset with a wider brim is NOT
+ * read here; the slicer's own bed check still refuses that slice, so the miss is a refusal, never a clipped print.
+ * auto_brim counts as a full brim (2bee.fdm prints brim_width for it).
+ */
+export function edgeReach(overrides: Readonly<Record<string, string | number | undefined>> = {}): number {
+  const num = (k: string, d: number) => { const v = Number(String(overrides[k] ?? '').replace('%', '')); return overrides[k] !== undefined && Number.isFinite(v) ? v : d; };
+  const brimType = String(overrides.brim_type ?? 'auto_brim');
+  const brim = brimType === 'no_brim' || brimType === 'inner_only' ? 0 : num('brim_object_gap', 0.1) + num('brim_width', 5);
+  const loops = num('skirt_loops', 0);
+  const skirt = loops > 0 ? num('skirt_distance', 2) + loops * 0.5 : 0;
+  return Math.max(brim, skirt) + 1;
+}
+
 export interface ArrangeOpts {
   /** Space between parts, mm. */
   gap?: number;
@@ -705,8 +724,8 @@ export function arrange(fps: readonly Footprint[], plate: PlateRect, opts: Arran
   if (best) {
     best.boards.forEach((bd, k) => {
       // centre the plate's group: the used cells, moved to the middle of the free area
-      const ox = plate.x0 + margin + ((W - bd.ux) * cell) / 2;
-      const oy = plate.y0 + margin + ((H - bd.uy) * cell) / 2;
+      const ox = plate.x0 + margin + (Wmm - bd.ux * cell) / 2; // exact width, not whole cells: a 6.1 mm margin left a lone part 0.2 mm off centre
+      const oy = plate.y0 + margin + (Dmm - bd.uy * cell) / 2;
       for (const [i, p] of best!.pos) {
         if (p.plate !== k + 1) continue;
         placed[i] = { plate: p.plate, x: ox + p.x * cell - p.r.minX, y: oy + p.y * cell - p.r.minY, rot: p.t };

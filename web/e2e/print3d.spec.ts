@@ -266,8 +266,10 @@ test('an STL is arranged, sliced, changed by a chip, and uploaded only after the
   expect(upl.length).toBe(1);
   expect(upl[0].auth).toBe('Bearer dev-server-proxy-token'); // DEV_BRIDGES placeholder; the vite proxy adds the real key
   expect((upl[0].body as { gcode: string; name: string }).gcode).toBe(GCODE);
-  // The printer bridge was asked two things, and only two.
-  expect([...new Set(seen.printer.map((s) => s.path))].sort()).toEqual(['/v1/check', '/v1/upload']);
+  // The printer bridge was asked to check and to upload, and nothing else except the read-only upload progress
+  // (/v1/progress, a829e1929b: polled while the upload runs, so present or not depending on how long it takes).
+  const asked = [...new Set(seen.printer.map((s) => s.path))].sort();
+  expect(asked.filter((x) => x !== '/v1/progress')).toEqual(['/v1/check', '/v1/upload']);
   /* ⚠ RE-STATED 2026-11-15: this said NO start/pause/stop/resume button after an upload, true under the
    * 2026-10-14 "Upload only" ruling and stale since fa2a01fbc2 (founder 2026-10-20, remote start). What must
    * still hold after an upload: Start exists and is OFF until a person ticks "I am at the printer", and nothing
@@ -347,7 +349,7 @@ test('two solids in one file, one tilted: separated, laid flat and arranged by t
   await page.getByTestId('p3d-file').setInputFiles({ name: 'kit.stl', mimeType: 'model/stl', buffer: stl });
   await expect(page.getByTestId('p3d-layout-note')).toContainText('kit: 2 objects separated');
   await expect(page.getByTestId('p3d-layout-note')).toContainText('kit_part2: laid on its 900 mm² face');
-  await expect(page.getByTestId('p3d-layout-note')).toContainText('Arranged by this app: 2 parts on 1 plate, 5 mm apart, centred');
+  await expect(page.getByTestId('p3d-layout-note')).toContainText('Arranged by this app: 2 parts on 1 plate, 5 mm apart, 6.1 mm from the plate edge for the brim, centred');
   await expect(page.getByTestId('p3d-plate-1')).toContainText('Plate 1 (2 parts)');
   await expect(page.getByTestId('p3d-plate-1')).toContainText('Up to date', { timeout: 20_000 });
 

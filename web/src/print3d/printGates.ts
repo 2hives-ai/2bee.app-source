@@ -35,7 +35,7 @@
 export type PrintGateState = 'PASS' | 'FAIL' | 'PENDING';
 
 export interface PrintGate {
-  id: 'parts' | 'sliced' | 'engine' | 'fit' | 'filament' | 'bridge' | 'code' | 'checklist';
+  id: 'parts' | 'sliced' | 'engine' | 'support' | 'fit' | 'filament' | 'bridge' | 'code' | 'checklist';
   name: string;
   /** The physical failure it guards. */
   guards: string;
@@ -85,6 +85,13 @@ export interface PrintGateInput {
   engine: { name: string; printed: boolean } | null;
   /** A PERSON ticked "first print from this engine: a calibration print, I stay for the first layer" for this plate. */
   calibrationAck: boolean;
+  /** Support against the part, measured on the plate's G-code (supportGap.ts). Absent = not measured: PENDING when the
+   *  slice is current. 'off' = the G-code has no support. */
+  support?:
+    | { kind: 'off' }
+    | { kind: 'reading' }
+    | { kind: 'error'; why: string }
+    | { kind: 'done'; topGap: number; points: number; checked: number; areaMm2: number; where: { x: number; y: number; z: number }[]; zRange: [number, number] | null };
 }
 
 const first = (s: string) => s.split('\n')[0].slice(0, 160);
@@ -145,6 +152,28 @@ export function printGates(i: PrintGateInput): PrintGate[] {
   });
 
   // G-FIT (every part)
+  // G-SUPPORT (founder 2026-11-30: "the support is merged with the object, I cant take the support out from the object!!!!!
+  // it need a gate!"). Read from the G-code, never from the setting: a support bead laid onto a part bead with no gap.
+  const sp = i.support;
+  g.push({
+    id: 'support',
+    name: 'Support comes off the part',
+    guards: 'support printed straight onto the part (no Z or XY gap), so it fuses to the part and cannot be removed',
+    ...(s.status !== 'current' || i.plate === null
+      ? { state: 'PENDING' as const, why: 'Known when the plate is sliced.' }
+      : !sp || sp.kind === 'reading'
+        ? { state: 'PENDING' as const, why: 'Reading the sliced G-code for support.' }
+        : sp.kind === 'error'
+          ? { state: 'FAIL' as const, why: `The G-code could not be read for the support check: ${first(sp.why)}` }
+          : sp.kind === 'off'
+            ? { state: 'PASS' as const, why: 'No support in this slice.' }
+            : !(sp.topGap > 0)
+              ? { state: 'FAIL' as const, why: `The G-code gives no support top gap above 0 (support_top_z_distance = ${sp.topGap}): support is printed straight onto the part and will not come off. Set a top gap (0.2 mm) and slice again.` }
+              : sp.points > 0
+                ? { state: 'FAIL' as const, why: `Support touches the part at ${sp.points} spot${sp.points === 1 ? '' : 's'} (about ${sp.areaMm2} mm²)${sp.zRange ? `, Z ${sp.zRange[0].toFixed(2)}${sp.zRange[1] !== sp.zRange[0] ? `–${sp.zRange[1].toFixed(2)}` : ''} mm` : ''}${sp.where[0] ? `, e.g. at x ${sp.where[0].x} y ${sp.where[0].y}` : ''}. There it is fused to the part. Turn the part so it needs less support, or raise the support gap, and slice again.` }
+                : { state: 'PASS' as const, why: `Support keeps its gap: ${sp.checked} support points checked, none touches the part (top gap ${sp.topGap} mm).` }),
+  });
+
   g.push({
     id: 'fit',
     name: 'Every part fits on a plate',
