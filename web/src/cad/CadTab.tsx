@@ -2852,6 +2852,7 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
               onOpenSettings={openSettings}
               insert={cadPick}
               scad={{ host: makeLibraryHost(library), path: selfPath }}
+              onOpenFile={openFileAndAsk}
             />
           ) : (
             <div

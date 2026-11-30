@@ -30,6 +30,7 @@ import {
   STALE_FAILURE,
   withReference,
   withSelection,
+  selectionElsewhere,
   type AskConfig,
   type Bounds,
 } from './ask';
@@ -57,22 +58,7 @@ type Msg =
 
 type NewMsg = Msg extends infer M ? (M extends Msg ? Omit<M, 'id'> : never) : never;
 
-/**
- * A selection reference that names a file other than `selfPath` ("[cube at line 268 of a/b.scad, ...]", see
- * mesh.ts leafReference). Returns that file and the prompt to send once it is open: the "of <file>" dropped (it is the
- * open file then) and the "spans ..." dropped (those coordinates are in the CALLING file's frame, not this one's).
- * Several files named: the first. Null when every reference is in the open file (or there is none).
- */
-export function selectionElsewhere(prompt: string, selfPath: string): { path: string; prompt: string } | null {
-  const files = [...prompt.matchAll(/\[[^\]]*? at line \d+ of ([^,\]]+)[,\]]/g)].map((m) => m[1].trim()).filter((f) => f !== selfPath);
-  if (!files.length) return null;
-  const path = files[0];
-  const esc = path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const rewritten = prompt
-    .replace(new RegExp(` of ${esc}(?=[,\\]])`, 'g'), '')
-    .replace(/, spans x [^\]]*? mm\]/g, ']');
-  return { path, prompt: rewritten };
-}
+export { selectionElsewhere } from './ask';
 
 const mm = (n: number) => (Math.round(n * 10) / 10).toString();
 function sizeOf(b: Bounds | null): string | null {

@@ -487,6 +487,23 @@ export const FORBIDDEN_CONSTRUCTS: readonly string[] = [
  * re-centre is two clicks on the same point.
  */
 /**
+ * A selection reference that names a file other than `selfPath` ("[cube at line 268 of a/b.scad, ...]", see
+ * mesh.ts leafReference). Returns that file and the prompt to send once it is open: the "of <file>" dropped (it is the
+ * open file then) and the "spans ..." dropped (those coordinates are in the CALLING file's frame, not this one's).
+ * Several files named: the first. Null when every reference is in the open file (or there is none).
+ */
+export function selectionElsewhere(prompt: string, selfPath: string): { path: string; prompt: string } | null {
+  const files = [...prompt.matchAll(/\[[^\]]*? at line \d+ of ([^,\]]+)[,\]]/g)].map((m) => m[1].trim()).filter((f) => f !== selfPath);
+  if (!files.length) return null;
+  const path = files[0];
+  const esc = path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const rewritten = prompt
+    .replace(new RegExp(` of ${esc}(?=[,\\]])`, 'g'), '')
+    .replace(/, spans x [^\]]*? mm\]/g, ']');
+  return { path, prompt: rewritten };
+}
+
+/**
  * The prompt after a selection changed: the previous selection text `prev` is REPLACED by `next` where it still
  * stands in the prompt (Ctrl+click removing a solid takes it out of the text too); otherwise `next` is appended.
  * An empty `next` removes `prev`.
@@ -2133,6 +2150,8 @@ export interface AskPanelProps {
   insert?: { nonce: number; text: string; replace?: string } | null;
   /** The design's library host and path, so its `use`/`include` resolve when the reply is checked. */
   scad?: ScadOptions;
+  /** Open another file of this design and send `prompt` there (a selection drawn in that file; see selectionElsewhere). */
+  onOpenFile?: (path: string, prompt: string) => void;
 }
 
 /* ⚠ THERE IS DELIBERATELY NO `onGoToLine` HERE, and the first draft had one.
@@ -2153,6 +2172,7 @@ export function AskPanel({
   online,
   insert = null,
   scad,
+  onOpenFile,
 }: AskPanelProps) {
   const [state, setState] = useState<AskState>(INITIAL_ASK_STATE);
   /* The editor text NOW, read when a reply lands. See {@link STALE_FAILURE}. */
@@ -2196,9 +2216,16 @@ export function AskPanel({
     () => buildRequest(cfg, state.prompt, source),
     [cfg, state.prompt, source],
   );
+  /* A selection drawn in another file: the AI can change only the open file, so asking would come back unchanged
+   * (founder 2026-11-30). Blocks Ask like a preflight refusal, and offers to open that file and ask there. */
+  const elsewhere = useMemo(() => selectionElsewhere(state.prompt, scad?.path ?? ''), [state.prompt, scad?.path]);
   const blockedBefore = useMemo(
-    () => preflight(cfg, state.prompt, effectiveOnline),
-    [cfg, state.prompt, effectiveOnline],
+    () => preflight(cfg, state.prompt, effectiveOnline) ?? (elsewhere ? {
+      kind: 'refused' as const,
+      headline: `What you selected is drawn in ${elsewhere.path}, not in the open file`,
+      detail: 'The AI can change only the open file, so it would come back unchanged. Open that file and ask there.',
+    } : null),
+    [cfg, state.prompt, effectiveOnline, elsewhere],
   );
 
   const dispatch = useCallback(
@@ -2376,6 +2403,14 @@ export function AskPanel({
       {blockedBefore ? (
         <p className="bad" data-testid="cad-ask-preflight" style={{ marginTop: 6 }}>
           <strong>{blockedBefore.headline}.</strong> {blockedBefore.detail}
+          {elsewhere && onOpenFile ? (
+            <>
+              {' '}
+              <button type="button" data-testid="cad-ask-open-file" onClick={() => { onOpenFile(elsewhere.path, ''); dispatch({ t: 'prompt', text: elsewhere.prompt }); }}>
+                Open {elsewhere.path.split('/').pop()} and ask there
+              </button>
+            </>
+          ) : null}
         </p>
       ) : null}
 
