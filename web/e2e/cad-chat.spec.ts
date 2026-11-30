@@ -64,3 +64,48 @@ test('chat view: no menus, a request changes the model, Undo puts it back, Save 
   const thumb = await page.evaluate(() => localStorage.getItem('2bee.app.thumb.chat test block'));
   expect(thumb).toContain('data:image/png');
 });
+
+/*
+ * Founder 2026-12-01: "In the cad I should able to see the code somewhere or open it up (no need to show it
+ * constantly!)", then "and edit the code". Closed by default; Code opens it; a typed edit is the text the next
+ * chat request sends; the open/closed choice survives a reload; Hide code takes it away again.
+ */
+test('chat view: the code is hidden until Code is pressed, can be edited, and the edit is what the AI gets', async ({ page }) => {
+  const bodies: string[] = [];
+  page.on('request', (r) => {
+    if (r.url() === ENDPOINT && r.method() === 'POST') bodies.push(r.postData() ?? '');
+  });
+  await page.goto('/');
+  await page.getByTestId('tab-cad').click();
+  await expect(page.getByTestId('cad-chat')).toBeVisible();
+  const toggle = page.getByTestId('cad-code-toggle');
+  const code = page.getByTestId('cad-chat-code');
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+  await expect(code).toHaveCount(0);
+
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  await expect(code).toBeVisible();
+  await expect(code).toHaveValue('cube([30, 20, 10]);\n');
+  await expect(page.getByTestId('cad-preview-canvas')).toBeVisible();
+
+  await code.fill('cube([30, 20, 25]); // typed by hand\n');
+  await expect(page.getByTestId('cad-dirty')).toBeVisible();
+  await page.getByTestId('cad-chat-prompt').fill('make it 60 mm tall');
+  await page.getByTestId('cad-chat-send').click();
+  await expect(page.getByTestId('cad-chat-reply').last()).toContainText('Now 30 × 20 × 60 mm');
+  expect(bodies.length).toBeGreaterThan(0);
+  expect(bodies[0]).toContain('cube([30, 20, 25]); // typed by hand');
+  // The AI's change lands in the open panel too: one text, not two copies.
+  await expect(code).toHaveValue(/^cube\(\[30, 20, 60\]\);\s*$/);
+
+  await page.reload();
+  await page.getByTestId('tab-cad').click();
+  await expect(page.getByTestId('cad-chat-code')).toBeVisible();
+  await page.getByTestId('cad-code-toggle').click();
+  await expect(page.getByTestId('cad-chat-code')).toHaveCount(0);
+  await page.reload();
+  await page.getByTestId('tab-cad').click();
+  await expect(page.getByTestId('cad-chat')).toBeVisible();
+  await expect(page.getByTestId('cad-chat-code')).toHaveCount(0);
+});

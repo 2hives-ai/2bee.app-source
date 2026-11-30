@@ -86,6 +86,8 @@ const AI_CHANGE = 'the AI change';
  */
 export type CadView = 'chat' | 'code';
 export const CAD_VIEW_KEY = '2bee.app.cad.view';
+/** Whether the chat view's code panel is open ('1') or closed (anything else). */
+export const CAD_CHAT_CODE_KEY = '2bee.app.cad.chat-code';
 export function readCadView(search: string, stored: string | null): CadView {
   const q = new URLSearchParams(search).get('cad');
   if (q === 'code' || q === 'chat') return q;
@@ -1697,6 +1699,29 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
   }, []);
   /** So is the Save dialog — see {@link SaveDialog}. */
   const [saveShowing, setSaveShowing] = useState(false);
+  /**
+   * The chat view's code panel (founder 2026-12-01: "In the cad I should able to see the code somewhere or open
+   * it up (no need to show it constantly!)", then "and edit the code"). Closed by default; the choice is kept in
+   * this browser. It is the same editor and the same text as the code view, so a typed edit rebuilds the model,
+   * the chat's next request starts from it, and Save stores it.
+   */
+  const [codeOpen, setCodeOpen] = useState(() => {
+    try {
+      return globalThis.localStorage?.getItem(CAD_CHAT_CODE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleCode = useCallback(() => {
+    setCodeOpen((o) => {
+      try {
+        globalThis.localStorage?.setItem(CAD_CHAT_CODE_KEY, o ? '0' : '1');
+      } catch {
+        /* a browser that refuses storage still toggles; it just forgets on reload */
+      }
+      return !o;
+    });
+  }, []);
   const openPanel = useRef<HTMLDivElement>(null);
   const savePanel = useRef<HTMLDivElement>(null);
   /** Where `Jump to next error` is in the console's own ordering. */
@@ -2276,6 +2301,16 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
               />
             ) : (
               <>
+                <button
+                  type="button"
+                  data-testid="cad-code-toggle"
+                  aria-pressed={codeOpen}
+                  aria-controls="cad-chat-code-panel"
+                  title={codeOpen ? 'Hide the code' : 'Show and edit the code of this design'}
+                  onClick={toggleCode}
+                >
+                  {codeOpen ? 'Hide code' : 'Code'}
+                </button>
                 {/* Founder 2026-11-13: "how can I create a new cad design? where is the new button?" */}
                 <button type="button" data-testid="cad-new" title="Start an empty design; the current text stays on Undo" onClick={() => runCommand('file.new')}>
                   New
@@ -2375,6 +2410,12 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
             )}
           </div>
           <ParamsPanel source={src} onChange={onParam} />
+          <div className="cad-simple-work">
+          {codeOpen ? (
+            <div className="cad-simple-code" id="cad-chat-code-panel" data-testid="cad-chat-code-panel">
+              <CadEditor value={src} onChange={setSrc} marks={marks} testid="cad-chat-code" label={`Code of ${selfPath || 'this design'}`} />
+            </div>
+          ) : null}
           <div className="cad-simple-canvas">
             {animated ? (
               <CadAnim source={deferredMeshSrc} path={selfPath} files={libraryFiles} onFrame={setAnimMesh} />
@@ -2396,6 +2437,7 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
               onPickPart={onPickPart}
               onSelectLeaves={onSelectLeaves}
             />
+          </div>
           </div>
         </div>
         <GatesPanel

@@ -1144,6 +1144,10 @@ em.warn[data-testid="mm-only-slot"] {
 .cad-simple-bar .note, .cad-simple-bar .bad { margin: 0; font-size: 13px; }
 .cad-simple-save { flex: 0 0 auto; }
 .cad-simple-canvas { position: relative; flex: 1; min-height: 240px; }
+/* The code panel beside the 3D view, opened by the Code button (founder 2026-12-01). */
+.cad-simple-work { display: flex; flex: 1; min-height: 240px; min-width: 0; gap: 12px; }
+.cad-simple-work > .cad-simple-canvas { min-width: 0; }
+.cad-simple-code { flex: 0 0 42%; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .cad-chat {
   display: flex; flex-direction: column; min-height: 0; background: var(--panel);
   border: 1px solid var(--line); border-radius: var(--radius); padding: 12px; gap: 10px;
