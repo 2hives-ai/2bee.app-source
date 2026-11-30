@@ -7,6 +7,7 @@ import {
   useDeferredValue,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import { FilesLine, designFiles } from './files';
 import { parseScad, sceneLines, type ScadResult, type SceneLine } from './scad';
 import { meshScene } from './mesh';
 import { CadPreview, pickReference, type CadCamera, type PartPick } from './preview';
@@ -2534,6 +2535,15 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
             One act, one control. */}
       </div>
 
+      {/* ---- which files this design is (founder 2026-11-30: "where can I see the file(s) I am working on?") ---- */}
+      <FilesLine
+        files={designFiles(selfPath, src, parsed.reads, library.files)}
+        onOpen={(path) => {
+          const source = library.files.get(path);
+          if (source === undefined) return;
+          acceptDesign({ id: path, title: path.split('/').pop() || path, path, source, files: Object.fromEntries(library.files) });
+        }}
+      />
       {/* ---- what a menu command answered, or refused ---------------------- */}
       {report ? (
         <div

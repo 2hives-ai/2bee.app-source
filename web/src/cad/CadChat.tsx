@@ -258,10 +258,16 @@ export function CadChat({ source, scad, onApply, onUndo, cfg, onPatch, autoAsk =
     }
     const before = sizeOf(r.shape.before);
     const after = sizeOf(r.shape.after);
+    // Founder 2026-11-30, cnc_limit_switch_y_mount_3d.scad: three asks in a row came back "Done. Now 48 x 163 x 39.5 mm."
+    // with the shape unchanged, because the file only CALLS a module from a used file and the AI can edit only the open
+    // file. "Done" was false there. Now an unchanged shape says so first, and names the used files the shape may live in.
+    const used = [...out.source.matchAll(/^\s*(?:use|include)\s*<([^>]+)>/gm)].map((m) => m[1]);
+    const unchangedText = `Nothing in the shape changed (still ${after ?? 'the same size'}).` +
+      (used.length ? ` This file draws its part from ${used.join(', ')}, and only the open file can be edited here: open ${used.length === 1 ? 'that file' : 'the file that holds the part'} and ask there.` : '');
     push({
       role: 'ai',
-      tone: 'ok',
-      text: after ? `Done. Now ${after}${before && before !== after ? ` (was ${before})` : ''}.` : 'Done.',
+      tone: r.shape.changed ? 'ok' : 'bad',
+      text: !r.shape.changed ? unchangedText : after ? `Done. Now ${after}${before && before !== after ? ` (was ${before})` : ''}.` : 'Done.',
       /* Every caution except the shape sentence, which goes under Details: the
        * refusals and an unsound mesh must be read, the triangle counts need not. */
       notes: r.cautions.filter((c) => c !== r.shape.sentence),
