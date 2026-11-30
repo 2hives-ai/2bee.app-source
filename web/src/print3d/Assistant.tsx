@@ -250,11 +250,11 @@ export function Assistant(p: AssistantProps) {
 
   const failureText = (f: AskFailure) => `${f.headline}. ${f.detail} Nothing was changed.`;
 
-  const ask = async () => {
-    const text = prompt.trim();
+  const ask = async (chipText?: string) => {
+    const text = (chipText ?? prompt).trim();
     if (!text || busy) return;
     say({ role: 'user', text });
-    setPrompt('');
+    if (chipText === undefined) setPrompt('');
     setBusy(true);
     abort.current = new AbortController();
     const out = await askPrint({
@@ -493,9 +493,14 @@ export function Assistant(p: AssistantProps) {
                           key={j}
                           type="button"
                           className="p3d-chip"
-                          disabled={!Object.keys(c.accepted).length}
-                          title={c.refused.length ? `Refused: ${refusedText(c.refused)}` : undefined}
+                          disabled={busy}
+                          title={c.refused.length ? `Refused: ${refusedText(c.refused)}` : !Object.keys(c.accepted).length ? 'Asks the AI for this; nothing changes until you press Apply.' : undefined}
                           onClick={() => {
+                            // A chip with settings applies them. A chip without (a layout idea, a wish: "Print all hooks
+                            // upside down") used to be greyed out and dead (founder 2026-11-30: "the options in the AI chat
+                            // are disabled, I can't click on them"): it now asks the AI, whose answer comes back as a
+                            // proposal with its own Apply, so still nothing changes unseen.
+                            if (!Object.keys(c.accepted).length) { void ask(c.label); return; }
                             say({ role: 'user', text: c.label });
                             if (commit(c.accepted, { title: c.label })) say({ role: 'ai', text: `Changed: ${Object.entries(c.accepted).map(([k, v]) => describe(k, v)).join(', ')}.` });
                           }}

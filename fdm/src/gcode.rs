@@ -1989,6 +1989,26 @@ impl<'a> Gen<'a> {
             }
         }
 
+        // 🔴 Every extrusion on the bed, support included (2026-11-30). The brim check above covers the first-layer
+        // extent only, and pipeline::check_bed the mesh only: tree support grows up to ~11 mm past its part, and on the
+        // founder's 11-hook plate it was extruded at x -8..264 on a 256 mm bed (soft endstops are off after the X2D
+        // start G-code, so the firmware does not stop it). Refused, naming the feature and the layer; nothing clipped.
+        if self.p.printable_area.len() >= 3 {
+            if let Some((lo, hi)) = geo::bbox(&self.p.printable_area) {
+                const TOL: f64 = 0.01;
+                for p in plans {
+                    for q in &p.paths {
+                        if let Some(pt) = q.pts.iter().find(|t| t.x < lo[0] - TOL || t.y < lo[1] - TOL || t.x > hi[0] + TOL || t.y > hi[1] + TOL) {
+                            return Err(FdmError::Geometry(format!(
+                                "{} at z {:.2} reaches x {:.2} y {:.2}, outside the bed (x {:.1}..{:.1}, y {:.1}..{:.1}, printable_area); \
+                                 move the part in (support spreads past the part), or turn support off for it. Nothing was clipped",
+                                q.feature.orca_name(), p.z, pt.x, pt.y, lo[0], hi[0], lo[1], hi[1])));
+                        }
+                    }
+                }
+            }
+        }
+
         let facts = PrintFacts { first_layer_min: fl_min, first_layer_max: fl_max, max_print_z: plans.last().unwrap().z, max_z_height: plans.last().unwrap().z, total_layers: n };
         let base = self.base_vars(&facts);
 

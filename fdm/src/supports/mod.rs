@@ -36,6 +36,11 @@ pub struct SupportInput<'a> {
     pub blockers: &'a [Polys],
     /// Brim footprint of the first object layer, used to trim first-layer support (None = no brim).
     pub brim: Option<&'a Polys>,
+    /// OTHER parts on the same plate, per layer of THIS object (same index as `layers`; empty slice = none), in the
+    /// layers' frame. 2026-11-30: support is made for one part at a time, and on a plate of nested ceiling hooks a
+    /// part's tree support grew into its neighbour (2 hooks: 44772 contact points). Tree branches route around these
+    /// like around the part itself; every support layer then keeps the XY and Z gap to them.
+    pub obstacles: &'a [Polys],
 }
 
 #[derive(Clone, Debug)]
@@ -112,6 +117,7 @@ pub fn generate(inp: &SupportInput) -> Result<SupportPlan, FdmError> {
     let blockers: Vec<Polys> = if inp.blockers.len() == n {
         inp.blockers.iter().map(|b| if b.is_empty() { Vec::new() } else { poly::offset(&tr(b), 0.1) }).collect()
     } else { vec![Vec::new(); n] };
+    let obst: Vec<Polys> = (0..n).map(|i| inp.obstacles.get(i).filter(|p| !p.is_empty()).map(|p| tr(p)).unwrap_or_default()).collect();
     let mut g = Gen::new(GenInput { cfg, layers, enforcers, blockers })?;
     g.compute_buildplate_covered();
     let top_contacts = g.top_contact_layers();
@@ -133,6 +139,7 @@ pub fn generate(inp: &SupportInput) -> Result<SupportPlan, FdmError> {
     let interface_layers = g.generate_interface_layers(&bottom_contacts, &top_contacts, &intermediate, &[]);
     let brim: Polys = inp.brim.map(|b| tr(b)).unwrap_or_default();
     let raft_layers = g.generate_raft_base(&top_contacts, &interface_layers, &intermediate, &brim);
+    { let (gso, gos) = (g.sp.gap_support_object, g.sp.gap_object_support); let all: Vec<Id> = [&bottom_contacts, &top_contacts, &intermediate, &interface_layers].iter().flat_map(|v| v.iter().copied()).collect(); g.trim_support_by_object_z_gap(&all, gso, gos); g.trim_support_by_obstacles(&all, &obst, gso, gos, cfg.support_object_xy_distance); }
     let descs = g.generate_support_layers(&[&raft_layers, &bottom_contacts, &top_contacts, &intermediate, &interface_layers]);
     let lp = g.generate_support_toolpaths(&descs, &raft_layers, &bottom_contacts, &top_contacts, &intermediate, &interface_layers)?;
     for l in lp {
@@ -173,6 +180,7 @@ mod tree_entry {
         let n = layers.len();
         let enforcers: Vec<Polys> = if inp.enforcers.len() == n { inp.enforcers.iter().map(&tr).collect() } else { vec![Vec::new(); n] };
         let blockers: Vec<Polys> = if inp.blockers.len() == n { inp.blockers.iter().map(&tr).collect() } else { vec![Vec::new(); n] };
+        let obst: Vec<Polys> = (0..n).map(|i| inp.obstacles.get(i).filter(|p| !p.is_empty()).map(|p| tr(p)).unwrap_or_default()).collect();
         let mut g = Gen::new(GenInput { cfg, layers, enforcers: enforcers.clone(), blockers: blockers.clone() })?;
         g.tree_mode = true;
         let msettings = ts::MeshGroupSettings::new(cfg, &g.sp, &g.p.flow, &g.p.interface_flow, g.p.ext_perimeter_width);
@@ -195,7 +203,8 @@ mod tree_entry {
         if num_support_layers == 0 { plan.notes.push("no support contacts".into()); return Ok(plan); }
         let mut outlines: Vec<Polys> = vec![Vec::new(); total];
         let res = ts::mm(tcfg.resolution);
-        for i in 0..n { outlines[i + nraft] = poly::simplify(&slices[i], res); }
+        // the other parts are collision for the branches too (routed around, never cut through)
+        for i in 0..n { outlines[i + nraft] = poly::simplify(&if obst[i].is_empty() { slices[i].clone() } else { poly::union2(&slices[i], &obst[i]) }, res); }
         let volumes = tv::Volumes::new(&tcfg, outlines, blockers.clone(), Vec::new());
         let nl = num_support_layers;
         let mut ctx = tips::TreeCtx {
@@ -225,6 +234,7 @@ mod tree_entry {
         let interface_layers = g.generate_interface_layers(&bottom_contacts, &top_contacts, &intermediate, &top_roofs1);
         let brim: Polys = inp.brim.map(|b| tr(b)).unwrap_or_default();
         let raft_layers = g.generate_raft_base(&top_contacts, &interface_layers, &intermediate, &brim);
+        { let (gso, gos) = (g.sp.gap_support_object, g.sp.gap_object_support); let all: Vec<Id> = [&bottom_contacts, &top_contacts, &intermediate, &interface_layers].iter().flat_map(|v| v.iter().copied()).collect(); g.trim_support_by_object_z_gap(&all, gso, gos); g.trim_support_by_obstacles(&all, &obst, gso, gos, cfg.support_object_xy_distance); }
         let descs = g.generate_support_layers(&[&raft_layers, &bottom_contacts, &top_contacts, &intermediate, &interface_layers]);
         let lp = g.generate_support_toolpaths(&descs, &raft_layers, &bottom_contacts, &top_contacts, &intermediate, &interface_layers)?;
         for l in lp {
@@ -271,7 +281,7 @@ mod tests {
         c
     }
     fn run(c: &SupportConfig, layers: &[Layer]) -> SupportPlan {
-        generate(&SupportInput { cfg: c, layers, origin: [0.0, 0.0], enforcers: &[], blockers: &[], brim: None }).unwrap()
+        generate(&SupportInput { cfg: c, layers, origin: [0.0, 0.0], enforcers: &[], blockers: &[], brim: None, obstacles: &[] }).unwrap()
     }
 
     #[test]
@@ -384,7 +394,7 @@ mod tests {
     fn unsupported_settings_are_refused() {
         let mut c = cfg_normal();
         c.thick_bridges = true;
-        let r = generate(&SupportInput { cfg: &c, layers: &t_layers(), origin: [0.0, 0.0], enforcers: &[], blockers: &[], brim: None });
+        let r = generate(&SupportInput { cfg: &c, layers: &t_layers(), origin: [0.0, 0.0], enforcers: &[], blockers: &[], brim: None, obstacles: &[] });
         assert!(matches!(r, Err(FdmError::Unsupported(_))));
     }
 
@@ -434,11 +444,63 @@ mod tests {
         assert!(checked > 30, "population examined: {checked}");
     }
 
+    /// The T shape with a first layer narrower than the rest (a chamfered or fillet bottom): stem -4..4 on layer 1,
+    /// -5.5..5.5 from layer 2, the 30 mm bar from z 10. Layer 2 overhangs layer 1 by 1.5 mm on each side.
+    fn t_layers_chamfered_foot() -> Vec<Layer> {
+        let rect = |x0: f64, x1: f64| -> Poly { Poly { contour: vec![[x0, -10.0], [x1, -10.0], [x1, 10.0], [x0, 10.0]], holes: vec![] } };
+        (0..70).map(|i| {
+            let z_top = 0.2 * (i as f64 + 1.0);
+            let region: Polys = if i == 0 { vec![rect(-4.0, 4.0)] } else if z_top - 0.1 < 10.0 { vec![rect(-5.5, 5.5)] } else { vec![rect(-15.0, 15.0)] };
+            Layer { index: i, z: z_top, h: 0.2, region }
+        }).collect()
+    }
+
+    #[test]
+    fn tree_first_layer_is_not_under_the_second_object_layer() {
+        // Founder 2026-11-30: "the support is merged with the object, I cant take the support out". Measured on the
+        // ceiling hook: the tree's first support layer (z 0.2) lay straight under the part's second layer (z 0.2..0.4),
+        // 0 mm Z gap, ~16 mm2. Support at z 0.2 must keep out of every object layer whose bottom is closer than the top
+        // gap (here layer 2, bottom 0.2) -- not only out of the first layer.
+        let c = cfg_tree();
+        let layers = t_layers_chamfered_foot();
+        let p = run(&c, &layers);
+        let first = p.layers.iter().find(|l| (l.z - 0.2).abs() < 1e-6).expect("a first support layer");
+        assert!(poly::area(&first.islands) > 1.0, "population: the first support layer has material ({} mm2)", poly::area(&first.islands));
+        let second_object_layer = &layers[1].region;
+        let overlap = poly::area(&poly::intersect(&first.islands, second_object_layer));
+        assert!(overlap < 0.05, "first support layer lies under the second object layer: {overlap} mm2 with 0 mm Z gap");
+    }
+
+    #[test]
+    fn support_keeps_clear_of_another_part_under_the_overhang() {
+        // 2026-11-30, nested ceiling hooks: support is made for one part at a time and grew into its neighbour. A second
+        // part (6 x 20 block, 0..6 mm) stands under the T's bar at x 8..14. PLANT: without it as an obstacle, support
+        // fills that spot; with it, no support island comes within the XY gap of it at any layer it occupies.
+        let block = vec![Poly { contour: vec![[8.0, -10.0], [14.0, -10.0], [14.0, 10.0], [8.0, 10.0]], holes: vec![] }];
+        let layers = t_layers();
+        let obst: Vec<Polys> = layers.iter().map(|l| if l.z <= 6.0 + 1e-9 { block.clone() } else { Vec::new() }).collect();
+        for c in [cfg_normal(), cfg_tree()] {
+            let blind = run(&c, &layers);
+            let keep = poly::offset(&block, c.support_object_xy_distance - 0.05);
+            // beside the block (its own layers): the XY gap; straight on top of it (z 6.2, 0 mm Z gap): not inside its footprint
+            // worst single layer: 0.05 mm2 over a 20 mm edge is ~2 um (polygon rounding; the 0.35 mm gap is what counts)
+            let hit = |p: &SupportPlan| -> f64 { p.layers.iter().map(|l| {
+                if l.z <= 6.0 + 1e-9 { poly::area(&poly::intersect(&l.islands, &keep)) }
+                else if l.z <= 6.2 + 1e-9 { poly::area(&poly::intersect(&l.islands, &poly::offset(&block, -0.05))) } else { 0.0 }
+            }).fold(0.0, f64::max) };
+            assert!(hit(&blind) > 0.5, "plant: {:?} support does not reach the block without obstacles ({} mm2)", c.support_type, hit(&blind));
+            let seen = generate(&SupportInput { cfg: &c, layers: &layers, origin: [0.0, 0.0], enforcers: &[], blockers: &[], brim: None, obstacles: &obst }).unwrap();
+            let per: Vec<String> = seen.layers.iter().filter(|l| l.z <= 6.2 + 1e-9).filter_map(|l| { let a = poly::area(&poly::intersect(&l.islands, &keep)); let b = poly::area(&poly::intersect(&l.islands, &block)); (a > 0.001).then(|| format!("z {:.2} bz {:.2} keep {:.3} in {:.3}", l.z, l.bottom_z, a, b)) }).collect();
+            assert!(hit(&seen) < 0.05, "{:?} support grows into the other part: {} mm2 on its worst layer {:?}", c.support_type, hit(&seen), per);
+            assert!(seen.layers.iter().any(|l| poly::area(&l.islands) > 1.0), "population: support still exists");
+        }
+    }
+
     #[test]
     fn tree_manual_is_refused() {
         let mut c = cfg_tree();
         c.support_type = SupportType::TreeManual;
-        let r = generate(&SupportInput { cfg: &c, layers: &t_layers(), origin: [0.0, 0.0], enforcers: &[], blockers: &[], brim: None });
+        let r = generate(&SupportInput { cfg: &c, layers: &t_layers(), origin: [0.0, 0.0], enforcers: &[], blockers: &[], brim: None, obstacles: &[] });
         assert!(matches!(r, Err(FdmError::Unsupported(_))));
     }
 

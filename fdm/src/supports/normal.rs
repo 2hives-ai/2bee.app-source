@@ -893,6 +893,54 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Keep every support layer clear of the OTHER parts on the plate (`obstacles`, per object layer, same frame as
+    /// `self.layers`): grown by `gap_xy` where the obstacle layer overlaps the support layer in Z, by NO_OVERLAP_XY_GAP
+    /// where it is within the Z gap above or below. 2026-11-30, nested ceiling hooks: one part's support grew into the next.
+    pub fn trim_support_by_obstacles(&mut self, support_layers: &[Id], obstacles: &[Polys], gap_above: f64, gap_below: f64, gap_xy: f64) {
+        if obstacles.iter().all(|p| p.is_empty()) { return; }
+        for &sid in support_layers {
+            let (pz, bz, empty) = { let s = &self.store.v[sid]; (s.print_z, s.bottom_print_z(), s.polygons.is_empty()) };
+            if empty { continue; }
+            let mut trimming: Polys = Vec::new();
+            for (i, ol) in self.layers.iter().enumerate() {
+                let Some(ob) = obstacles.get(i) else { break };
+                if ob.is_empty() { continue; }
+                let overlap = ol.bottom_z() < pz - EPS && ol.print_z > bz + EPS;
+                let above = ol.bottom_z() > pz - EPS && ol.bottom_z() < pz + gap_above.max(0.0) - EPS;
+                let below = ol.print_z < bz + EPS && ol.print_z > bz - gap_below.max(0.0) + EPS;
+                if overlap { trimming.extend(poly::offset_sq(ob, gap_xy.max(NO_OVERLAP_XY_GAP))); }
+                else if above || below { trimming.extend(poly::offset_sq(ob, NO_OVERLAP_XY_GAP)); }
+            }
+            if trimming.is_empty() { continue; }
+            let polys = std::mem::take(&mut self.store.v[sid].polygons);
+            self.store.v[sid].polygons = poly::diff(&polys, &trimming);
+        }
+    }
+
+    /// Keep the asked Z gap to the object ABOVE and BELOW every support layer, whatever stage made the layer.
+    /// 2026-11-30 (founder: "the support is merged with the object, I cant take the support out"): the tree path never
+    /// trimmed by the object, and generate_raft_base grows the first support layer by raft_first_layer_expansion and
+    /// trims it against the FIRST object layer only, so a first layer narrower than the second (a chamfer, a fillet,
+    /// elephant-foot compensation) left support straight under the second layer with 0 mm gap (hook: ~16 mm2; T-shape
+    /// test: 23.3 mm2). An object layer whose bottom is less than `gap_above` over the support top, or whose top is less
+    /// than `gap_below` under the support bottom, is subtracted grown by NO_OVERLAP_XY_GAP. Same-Z overlap is NOT handled
+    /// here (that is the XY gap, set by the stage that made the layer). A zero gap (soluble interface) is left alone.
+    pub fn trim_support_by_object_z_gap(&mut self, support_layers: &[Id], gap_above: f64, gap_below: f64) {
+        for &sid in support_layers {
+            let (pz, bz, empty) = { let s = &self.store.v[sid]; (s.print_z, s.bottom_print_z(), s.polygons.is_empty()) };
+            if empty || pz < self.sp.raft_contact_top_z + EPS { continue; }
+            let mut trimming: Polys = Vec::new();
+            for ol in &self.layers {
+                let above = gap_above > EPS && ol.bottom_z() > pz - EPS && ol.bottom_z() < pz + gap_above - EPS;
+                let below = gap_below > EPS && ol.print_z < bz + EPS && ol.print_z > bz - gap_below + EPS;
+                if above || below { trimming.extend(poly::offset_sq(&ol.slices, NO_OVERLAP_XY_GAP)); }
+            }
+            if trimming.is_empty() { continue; }
+            let polys = std::mem::take(&mut self.store.v[sid].polygons);
+            self.store.v[sid].polygons = poly::diff(&polys, &trimming);
+        }
+    }
+
     pub fn trim_support_layers_by_object(&mut self, support_layers: &[Id], gap_extra_above: f64, gap_extra_below: f64, gap_xy: f64) {
         let gap_xy_scaled = gap_xy;
         for &sid in support_layers {

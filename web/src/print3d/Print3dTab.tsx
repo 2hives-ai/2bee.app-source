@@ -140,6 +140,8 @@ const DEFAULT_PROCESS = '0.20mm Standard @BBL X2D';
 const GAP = 5;
 /** Closest the packer may put two parts when 5 mm needs another plate, mm. Brims of neighbours merge either way. */
 const GAP_MIN = 4;
+/** How far support may spread past a part's outline, mm (measured: ceiling hook, tree(auto), 11 mm). */
+const SUPPORT_SPREAD = 12;
 
 let uidN = 0;
 let gidN = 0;
@@ -331,17 +333,26 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
         return { job: { ...j, layout: 'app' as const, objects: j.objects.map((o) => ({ ...o, plate: null, placement: null })) }, text: `Arranging failed: ${why}` };
       };
       if (!plate) return unplace('the printer profile gives no build plate size, so nothing is placed.');
+      // With support on, each part's support is made for that part alone (2bee.fdm, like Orca) and spreads past its
+      // outline (measured 2026-11-30 on the ceiling hook, tree(auto): up to 11 mm). Nested parts then get a neighbour's
+      // support grown into them (founder: "layer 53 the support is collide?!"; 2 nested hooks: 44772 contact points),
+      // and a part near the edge gets support off the bed (x -8..264). So with support on: parts are packed as their
+      // XY BOX (no nesting into a neighbour's curve) and kept SUPPORT_SPREAD apart and from the edge. The support gate
+      // and 2bee.fdm's own bed check stay the guards: this only makes a clean layout likely.
+      const withSupport = [j.overrides.enable_support, ...j.objects.map((o) => o.overrides?.enable_support)].some((v) => v !== undefined && /^(1|true)$/i.test(String(v).trim()));
       const fps = j.objects.map((o) => {
         const t = tris.current.get(j.files[o.file]?.sha256 ?? '');
-        return t && t.length ? footprintOf(t) : { w: NaN, d: NaN };
+        const f = t && t.length ? footprintOf(t) : { w: NaN, d: NaN };
+        return withSupport ? { w: f.w, d: f.d } : f;
       });
       // the brim/skirt band around each part must stay on the plate too (edgeReach); the check uses the same inset plate
-      const margin = Math.max(2, edgeReach(j.overrides));
+      const margin = Math.max(2, edgeReach(j.overrides), withSupport ? SUPPORT_SPREAD + 1 : 0);
+      const GAP_ = withSupport ? Math.max(GAP, SUPPORT_SPREAD + 1) : GAP, GAP_MIN_ = withSupport ? GAP_ : GAP_MIN;
       // The packer is greedy. When the first try needs more than one plate, try harder before adding a plate (founder
       // 2026-11-30, 17 hooks: 16 + 1 at 5 mm / 15 deg; 17 on one plate at 4 mm / 5 deg). Fewest plates wins, then the
       // wider gap. The gap never goes below GAP_MIN, and checkLayout below re-measures at the gap actually used.
-      let a = arrange(fps, plate, { gap: GAP, margin }), gap = GAP;
-      for (const v of [{ gap: GAP_MIN, step: 15 }, { gap: GAP, step: 5 }, { gap: GAP_MIN, step: 5 }]) {
+      let a = arrange(fps, plate, { gap: GAP_, margin }), gap = GAP_;
+      for (const v of [{ gap: GAP_MIN_, step: 15 }, { gap: GAP_, step: 5 }, { gap: GAP_MIN_, step: 5 }]) {
         if (a.plates <= 1) break;
         const b = arrange(fps, plate, { gap: v.gap, margin, step: v.step });
         if (b.plates < a.plates || (b.plates === a.plates && b.tooBig.length < a.tooBig.length)) { a = b; gap = v.gap; }
@@ -356,7 +367,7 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
       const tooBig = a.tooBig.map((t) => ({ index: t.index, name: baseName(j.files[j.objects[t.index].file]?.name ?? `part ${t.index + 1}`), reason: t.reason }));
       const n = j.objects.length - tooBig.length;
       const note =
-        `Arranged by this app: ${n} part${n === 1 ? '' : 's'} on ${a.plates} plate${a.plates === 1 ? '' : 's'}, ${gap} mm apart, ${Math.round(margin * 10) / 10} mm from the plate edge for the brim, centred.` +
+        `Arranged by this app: ${n} part${n === 1 ? '' : 's'} on ${a.plates} plate${a.plates === 1 ? '' : 's'}, ${gap} mm apart, ${Math.round(margin * 10) / 10} mm from the plate edge for the ${withSupport ? 'support' : 'brim'}, centred.${withSupport ? ' Support is on: parts are not nested into each other, so the support of one cannot grow into the next.' : ''}` +
         (a.plates > 1 ? ` They do not fit on one plate, so ${a.plates} plates are used.` : '');
       setPlan({ tooBig, note });
       for (const k of Object.keys(platesRef.current).map(Number)) if (k > a.plates) setPlate(k, null);
@@ -380,7 +391,7 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
   );
 
   // A brim or skirt change moves the edge margin (edgeReach): this tab's layout is placed again so the band stays on the plate.
-  const reach = edgeReach(job.overrides);
+  const reach = `${edgeReach(job.overrides)}|${[job.overrides.enable_support, ...job.objects.map((o) => o.overrides?.enable_support)].map(String).join(',')}`;
   const lastReach = useRef(reach);
   useEffect(() => {
     if (lastReach.current === reach) return;

@@ -267,7 +267,7 @@ fn interleave(plans: Vec<LayerPlan>, layers: &[Layer], sp: &SupportPlan) -> (Vec
 /// `GCode::collect_layers_to_print`): a support layer within EPSILON of an object layer shares its LayerPlan (support
 /// paths FIRST: Orca extrudes the support layer before the object layer), others become their own LayerPlan.
 /// Returns the plans and, per plan, the object slice used for island grouping (empty for support-only layers).
-fn merge_supports(cfg: &Config, slice_cfg: &Config, mesh: &Mesh, layers: &[Layer], plans: Vec<LayerPlan>, origin: [f64; 2], issues: &mut Vec<String>) -> Result<(Vec<LayerPlan>, Vec<Polys>), FdmError> {
+fn merge_supports(cfg: &Config, slice_cfg: &Config, mesh: &Mesh, layers: &[Layer], plans: Vec<LayerPlan>, origin: [f64; 2], others: &[Mesh], issues: &mut Vec<String>) -> Result<(Vec<LayerPlan>, Vec<Polys>), FdmError> {
     let on = |k: &str| cfg.raw(k).map_or(false, |v| matches!(v.trim(), "1" | "true"));
     let int = |k: &str| num_of(cfg, k, 0.0) as i64;
     if !(on("enable_support") || int("enforce_support_layers") > 0 || int("raft_layers") > 0) {
@@ -286,7 +286,19 @@ fn merge_supports(cfg: &Config, slice_cfg: &Config, mesh: &Mesh, layers: &[Layer
     so.closing_radius = 0.0;
     let support_layers_in = slice::slice_mesh(mesh, &specs, so).layers;
     if had_closing { issues.push("supports: generated from slices without slice_closing_radius (the closing round trip leaves slivers the support generator mishandles)".into()); }
-    let sp: SupportPlan = supports::generate(&SupportInput { cfg: &scfg, layers: &support_layers_in, origin, enforcers: &[], blockers: &[], brim: brim.as_ref() })?;
+    // the other parts on the plate, sliced at THIS object's support layer z (index-aligned with support_layers_in)
+    let obstacles: Vec<Polys> = if others.is_empty() { Vec::new() } else {
+        let mut acc: Vec<Polys> = vec![Vec::new(); support_layers_in.len()];
+        for m in others {
+            let (_, omx) = m.bbox();
+            let ospecs = slice::stack_from_config(slice_cfg, omx[2])?;
+            for ol in slice::slice_mesh(m, &ospecs, so.clone()).layers {
+                if let Some(k) = support_layers_in.iter().position(|l| (l.z - ol.z).abs() < 1e-4) { acc[k].extend(ol.region); }
+            }
+        }
+        acc
+    };
+    let sp: SupportPlan = supports::generate(&SupportInput { cfg: &scfg, layers: &support_layers_in, origin, enforcers: &[], blockers: &[], brim: brim.as_ref(), obstacles: &obstacles })?;
     for n in &sp.notes { issues.push(format!("supports: {n}")); }
     let shift = sp.object_z_shift;
     let (out_plans, out_slices) = interleave(plans, layers, &sp);
@@ -335,7 +347,7 @@ pub struct ObjectPlan {
 }
 
 /// Everything per object up to the finished layer plans (slice, walls, surfaces, infill, ironing, supports). `mesh` is already placed.
-fn plan_object(mesh: Mesh, cfg: &Config, place: Placement, issues: &mut Vec<String>) -> Result<ObjectPlan, FdmError> {
+fn plan_object(mesh: Mesh, cfg: &Config, place: Placement, others: &[Mesh], issues: &mut Vec<String>) -> Result<ObjectPlan, FdmError> {
     // With a raft the OBJECT is an ordinary stack that starts with the normal layer height (the raft below it carries
     // `initial_layer_print_height`): the object lanes (slice, walls, surfaces, infill) see a config without the raft; the
     // support module and the G-code stage see the real one.
@@ -479,7 +491,7 @@ fn plan_object(mesh: Mesh, cfg: &Config, place: Placement, issues: &mut Vec<Stri
     }
 
     // 3b. supports and raft: generated from the object layers, merged into the print by z
-    let (plans, slices_per_plan) = merge_supports(cfg, slice_cfg, &mesh, layers, plans, ctr, issues)?;
+    let (plans, slices_per_plan) = merge_supports(cfg, slice_cfg, &mesh, layers, plans, ctr, others, issues)?;
     stage(&mut t0, "supports");
 
     Ok(ObjectPlan { mesh, plans, slices: slices_per_plan, open_loops: sliced.open_loops.len(), centre: ctr })
@@ -493,7 +505,7 @@ fn slice_inner(stl: &[u8], cfg: &Config, place: Placement) -> Result<PipelineOut
     check_bed(&mesh, cfg, place)?;
     refuse_unwired(cfg)?;
     refuse_bad_values(cfg)?;
-    let op = plan_object(mesh, cfg, place, &mut issues)?;
+    let op = plan_object(mesh, cfg, place, &[], &mut issues)?;
     let (mesh, plans, slices_per_plan, open_loops) = (op.mesh, op.plans, op.slices, op.open_loops);
     // 4. motion + G-code
     let settings = Settings::from_config(cfg);
@@ -699,6 +711,7 @@ fn slice_job_inner(objects: &[JobObject], cfg: &Config) -> Result<JobOutput, Fdm
         }
     }
     let order = arrange::print_order(&shifts);
+    let support_on = ["enable_support"].iter().any(|k| cfg.raw(k).map_or(false, |v| matches!(v.trim(), "1" | "true"))) || objects.iter().any(|o| o.overrides.iter().any(|(k, v)| k == "enable_support" && matches!(v.trim(), "1" | "true")));
     // per-object planning (the heavy part); objects are independent
     let mut plans_per: Vec<ObjectPlan> = Vec::new();
     let mut applied: Vec<Vec<(String, String)>> = vec![Vec::new(); n];
@@ -715,7 +728,9 @@ fn slice_job_inner(objects: &[JobObject], cfg: &Config) -> Result<JobOutput, Fdm
             &own
         };
         applied[i] = objects[i].overrides.iter().map(|(k, _)| (k.clone(), ocfg.raw_map().get(k).cloned().unwrap_or_default())).collect();
-        let planned = plan_object(mesh, ocfg, pl, &mut issues);
+        // other parts only matter when support is on (they are support obstacles, nothing else)
+        let others: Vec<Mesh> = if support_on { (0..n).filter(|&j| j != i).map(|j| meshes[j].clone()).collect() } else { Vec::new() };
+        let planned = plan_object(mesh, ocfg, pl, &others, &mut issues);
         if !std::ptr::eq(ocfg, cfg) { cfg.absorb_reads(ocfg); }
         plans_per.push(planned.map_err(|e| match e { FdmError::Geometry(m) => FdmError::Geometry(format!("{}: {m}", objects[i].name)), FdmError::Unsupported(m) => FdmError::Unsupported(format!("{}: {m}", objects[i].name)), o => o })?);
     }
