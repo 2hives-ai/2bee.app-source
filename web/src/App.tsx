@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { authConfigState, clearTokens } from './auth';
+import { signOutPasskey } from './passkeyAuth';
 import { SAMPLES, MESH_SAMPLES } from './samples';
 import ObjectPicker, {
   labelRepeatsHeading,
@@ -6531,6 +6533,23 @@ export default function App() {
           <button onClick={() => setDark(!dark)} title="Toggle theme" data-testid="theme-toggle">
             {dark ? '☀' : '☾'}
           </button>
+          {/* Sign out (founder 2026-11-30: "how can I sign out from 2bee.app?"). There was no way: the passkey session is an
+              HttpOnly cookie only the server can end, and the one Sign out button (AuthGate, not-admin state) went to the
+              Cognito logout page. This ends the server session (POST /api/auth/signout), drops any Cognito tokens this
+              page holds, and reloads, so the gate shows the sign-in page. Hidden where auth is not configured (dev/CI). */}
+          {authConfigState() !== 'absent' && (
+            <button
+              onClick={async () => {
+                await signOutPasskey();
+                clearTokens();
+                window.location.assign('/');
+              }}
+              title="Sign out of 2bee.app on this browser"
+              data-testid="sign-out"
+            >
+              Sign out
+            </button>
+          )}
         </div>
       </header>
 
