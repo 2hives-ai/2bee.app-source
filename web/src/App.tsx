@@ -131,7 +131,8 @@ import {
   listPlants,
   plan,
   planPlacement,
-  layoutExtent,
+  partsExtent,
+  NO_PLACEMENT,
   clearanceFor,
   spoilboardCatalogue,
   toolLibraryFor,
@@ -953,7 +954,8 @@ import { PcbTab } from './pcbtab/PcbTab';
 import { SendToRun } from './cnc/SendToRun';
 import { describeFinding } from './cnc/findings';
 import { runGates, type GateInput } from './cnc/runGates';
-import { edgeClamps } from './cnc/autoClamps';
+import { edgeClamps, stockOnMachine } from './cnc/autoClamps';
+import { clampKeepout, findSpot, movedOffset, type Rect } from './cnc/autoPlace';
 import { leftoverSurface } from './cnc/leftover';
 import { GatesPanel } from './gates/GatesPanel';
 import { fetchTransport as askTransport, readAskConfig as readAskCfg, readReply as readAskReply } from './cad/ask';
@@ -3536,8 +3538,8 @@ export default function App() {
   /* ── AUTOMATIC PLACEMENT, cnc chat view (founder 2026-10-15: "the positioning
    * of the objects should be fully automatic"; dragging is off there).
    *
-   * Each loaded design's extent is measured BY THE CORE (`layoutExtent`, cut
-   * extent at a 3 mm tool radius) at its as-drawn position, then the designs are
+   * Each loaded design's extent is measured BY THE CORE (`partsExtent`, cut
+   * extent at a 3 mm tool radius) where the core placed it (workpiece frame), then the designs are
    * shelf-packed onto the workpiece: 20 mm clamp margin (make/autoPlan.ts
    * CLAMP_MARGIN_MM), 10 mm between cut extents, left to right, then a new row.
    * Nothing here decides that the result is safe: the core still plans it and
@@ -3548,46 +3550,35 @@ export default function App() {
   const autoPlacedKey = useRef('');
   useEffect(() => {
     if (cncView !== 'chat' || !report?.drawing?.length || drawings.length === 0) return;
-    const key = drawings.map((d) => `${d.instance}@${d.rotation}`).join('|') + `#${stockX}x${stockY}#` + clamps.map((c) => `${c.x},${c.y},${c.w},${c.h},${c.rotation_deg ?? 0}`).join(';');
+    const placement = report.drawing_placement ?? NO_PLACEMENT;
+    const key =
+      drawings.map((d) => `${d.instance}@${d.rotation}`).join('|') +
+      `#${stockX}x${stockY}#` +
+      clamps.map((c) => `${c.x},${c.y},${c.w},${c.h},${c.rotation_deg ?? 0}`).join(';') +
+      `#${placement.cos},${placement.sin},${placement.dx_mm},${placement.dy_mm}`;
     if (autoPlacedKey.current === key) return;
     const split = splitDrawingParts(report.drawing, drawings.map((d) => d.instance));
     if (!split.ok) return;
     let alive = true;
     void (async () => {
       const MARGIN = 20, GAP = 10, R = 3, STEP = 5;
-      /* Keepouts: every declared clamp's footprint (swapped for a quarter turn) grown by
-       * the cutter radius + 2 mm, then each placed part's cut extent grown by GAP. The
-       * first spot scanning from the workpiece corner (rows of Y, then X) that touches
-       * none of them is taken. Founder 2026-10-16: a part had been placed ON a clamp. */
-      type Rect = [number, number, number, number];
-      const keepouts: Rect[] = clamps.map((c) => {
-        const quarter = Math.round(((c.rotation_deg ?? 0) % 180 + 180) % 180) === 90;
-        const w = quarter ? c.h : c.w, h = quarter ? c.w : c.h;
-        return [c.x - R - 2, c.y - R - 2, c.x + w + R + 2, c.y + h + R + 2];
-      });
-      const hits = (a: Rect) => keepouts.some((b) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]);
+      /* 🔴 ONE FRAME: the workpiece's (bug hunt 2026-12-01 P10, cnc/autoPlace.ts). `report.drawing`
+       * is already placed and turned by the core, so each drawing is measured WHERE IT IS
+       * (`partsExtent`), never re-placed through `layoutExtent`. Clamps are on the spoilboard and
+       * come in through the inverse of the core's own `drawing_placement`, turned about their
+       * own anchor. Keepouts: each clamp grown by the cutter radius + 2 mm, then each placed
+       * part's cut extent grown by GAP. Founder 2026-10-16: a part had been placed ON a clamp. */
+      const keepouts: Rect[] = clamps.map((c) => clampKeepout(c, placement, R + 2));
       const next = new Map<string, [number, number]>();
       for (const d of drawings) {
-        const asDrawn = await layoutExtent(
-          [{ id: d.instance, parts: split.byId.get(d.instance) ?? [], x_mm: d.offset[0], y_mm: d.offset[1], rotation_deg: d.rotation }],
-          R,
-        );
-        if (!alive || !asDrawn.ok) return;
-        const e = asDrawn.cut_extent;
-        let spot: [number, number] | null = null;
-        for (let y = MARGIN; !spot && y + e.height_mm <= stockY - MARGIN + 1e-6; y += STEP) {
-          for (let x = MARGIN; x + e.width_mm <= stockX - MARGIN + 1e-6; x += STEP) {
-            const r: Rect = [originX + x, originY + y, originX + x + e.width_mm, originY + y + e.height_mm];
-            if (!hits(r)) {
-              spot = [x, y];
-              break;
-            }
-          }
-        }
-        /* Nowhere free: leave it at the margin; the core's refusal says why. */
-        const [x, y] = spot ?? [MARGIN, MARGIN];
-        next.set(d.instance, [d.offset[0] + (originX + x - e.min_x), d.offset[1] + (originY + y - e.min_y)]);
-        keepouts.push([originX + x - GAP, originY + y - GAP, originX + x + e.width_mm + GAP, originY + y + e.height_mm + GAP]);
+        const here = await partsExtent(split.byId.get(d.instance) ?? [], R);
+        if (!alive || !here.ok) return;
+        const e = here.cut_extent;
+        /* Nowhere free: leave it where it is; the core's refusal says why. */
+        const spot = findSpot(e.width_mm, e.height_mm, { x: stockX, y: stockY }, keepouts, MARGIN, STEP);
+        const [x, y] = spot ?? [e.min_x, e.min_y];
+        next.set(d.instance, movedOffset(d.offset, [e.min_x, e.min_y], [x, y]));
+        keepouts.push([x - GAP, y - GAP, x + e.width_mm + GAP, y + e.height_mm + GAP]);
       }
       if (!alive) return;
       autoPlacedKey.current = key;
@@ -3597,7 +3588,7 @@ export default function App() {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cncView, report?.drawing, drawings.map((d) => `${d.instance}@${d.rotation}`).join('|'), stockX, stockY, clamps]);
+  }, [cncView, report?.drawing, report?.drawing_placement, drawings.map((d) => `${d.instance}@${d.rotation}`).join('|'), stockX, stockY, clamps]);
 
   /* ── PLACEMENT ADVISOR — TODO #28 ──────────────────────────────────────────
    *
@@ -5582,8 +5573,12 @@ export default function App() {
   const autoClamp = (id: string, count: 2 | 4 | 6): string | null => {
     const w = WORKHOLDING.find((x) => x.id === id);
     if (!w || !w.obstructs || w.footprintMm[0] <= 0) return `"${id}" is not a clamp with a footprint in the catalogue.`;
+    /* P11 (bug hunt 2026-12-01): the workpiece's box ON THE MACHINE, turned about its datum.
+     * It was the unturned box, so a quarter-turned workpiece got its clamps on empty table. */
+    const box = stockOnMachine([originX, originY], [stockX, stockY], rotation);
+    if ('refused' in box) return `No clamps placed: ${box.refused}`;
     pushSnapshot();
-    setClamps(edgeClamps({ x0: originX, y0: originY, w: stockX, h: stockY }, { id, footprint: w.footprintMm, heightMm: w.heightMm }, count));
+    setClamps(edgeClamps(box, { id, footprint: w.footprintMm, heightMm: w.heightMm }, count));
     setWorkholdingIds([...new Set([...workholdingIds, id])]);
     autoPlacedKey.current = '';
     return null;

@@ -2051,6 +2051,21 @@ export async function layoutExtent(
 }
 
 /**
+ * The extent of `parts` **where they already are**: no placement, no rotation.
+ * Use it on a slice of `Report.drawing`, which the core has ALREADY placed and
+ * turned (workpiece frame). {@link layoutExtent} cannot answer this: it always
+ * sets an absolute corner and turns again, which is how auto-placement moved and
+ * re-turned every part (bug hunt 2026-12-01 P10). Core: `wasm::parts_extent`.
+ */
+export type PartsExtentResult =
+  | { ok: true; parts: number; tool_radius_mm: number; extent: SizedExtent; cut_extent: SizedExtent }
+  | { ok: false; why: string };
+
+export async function partsExtent(parts: DrawingPart[], toolRadiusMm: number): Promise<PartsExtentResult> {
+  return callJson('parts_extent', [JSON.stringify(parts), toolRadiusMm]);
+}
+
+/**
  * 🔴 **Does the WHOLE SET fit the machine's travel — and if not, what would?**
  *
  * The union extent, put to the core's placement planner. The answer is a tagged

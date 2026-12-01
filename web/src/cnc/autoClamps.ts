@@ -58,3 +58,33 @@ export function edgeClamps(
   }
   return out;
 }
+
+/**
+ * The workpiece's box ON THE MACHINE, for `edgeClamps`. Bug hunt 2026-12-01 P11: the caller passed
+ * `{ x0: originX, y0: originY, w: stockX, h: stockY }`, which is the workpiece only when it is square
+ * to the machine. A workpiece turned a quarter about its datum occupies [originX − stockY, originX]
+ * in X, so every clamp went onto empty table beside it. The turn is anticlockwise about the datum,
+ * the same pivot and sign as the core's `Stock::rotation_deg`.
+ *
+ * At a turn that is not a quarter, the workpiece's edges do not follow the machine's axes, and an
+ * edge clamp squared to X/Y does not bear on them: refused with that reason, not approximated.
+ */
+export function stockOnMachine(
+  origin: readonly [number, number],
+  size: readonly [number, number],
+  rotationDeg: number,
+): { x0: number; y0: number; w: number; h: number } | { refused: string } {
+  const turns = (((rotationDeg % 360) + 360) % 360) / 90;
+  if (!Number.isFinite(turns) || Math.abs(turns - Math.round(turns)) > 1e-6) {
+    return {
+      refused: `the workpiece is turned ${rotationDeg}°, not a quarter turn, so its edges do not follow the machine axes and clamps cannot be placed square to them. Place them by hand.`,
+    };
+  }
+  const t = (Math.round(turns) % 4) * (Math.PI / 2);
+  const [c, s] = [Math.round(Math.cos(t)), Math.round(Math.sin(t))];
+  const pts = ([[0, 0], [size[0], 0], [size[0], size[1]], [0, size[1]]] as const).map(([u, v]) => [origin[0] + u * c - v * s, origin[1] + u * s + v * c]);
+  const xs = pts.map((p) => p[0]);
+  const ys = pts.map((p) => p[1]);
+  const x0 = Math.min(...xs), y0 = Math.min(...ys);
+  return { x0, y0, w: Math.max(...xs) - x0, h: Math.max(...ys) - y0 };
+}

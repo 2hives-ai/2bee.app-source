@@ -953,6 +953,47 @@ pub fn layout_extent(drawings_json: &str, tool_radius_mm: f64) -> String {
     .to_string()
 }
 
+/// The extent of `parts` **exactly where they already are**: no placement, no
+/// rotation, nothing moved. `parts_json` is a `DrawingPart[]`, typically one
+/// drawing's slice of `Report.drawing`, which the core has ALREADY placed and
+/// turned (workpiece frame).
+///
+/// 🔴 Why this exists (bug hunt 2026-12-01 P10): auto-placement fed those placed
+/// parts back into [`layout_extent`] with the drawing's offset and rotation, so
+/// the core applied both a second time. `PlacedDrawing::at` always sets an
+/// absolute corner, so `layout_extent` cannot say where placed parts ARE; this
+/// can. Same arc-aware `Extent::from_parts` the layout uses, so the host does not
+/// grow a second extent implementation.
+///
+/// `cut_extent` is grown by `tool_radius_mm` (no default; see [`NO_TOOL_RADIUS`]).
+/// No parts is a refusal, never a zero extent (see [`EMPTY_SHEET`]).
+#[wasm_bindgen]
+pub fn parts_extent(parts_json: &str, tool_radius_mm: f64) -> String {
+    let Some(radius) = tool_radius(tool_radius_mm) else {
+        return refused(NO_TOOL_RADIUS);
+    };
+    let parts: Vec<DrawingPart> = match serde_json::from_str(parts_json) {
+        Ok(p) => p,
+        Err(e) => {
+            return refused(&format!(
+                "the parts were rejected: {e}. NOTHING was read from them, so nothing was measured"
+            ))
+        }
+    };
+    let parts: Vec<Part> = parts.iter().map(to_part).collect();
+    let Some(extent) = Extent::from_parts(&parts) else {
+        return refused(EMPTY_SHEET);
+    };
+    serde_json::json!({
+        "ok": true,
+        "parts": parts.len(),
+        "tool_radius_mm": radius,
+        "extent": extent_json(&extent),
+        "cut_extent": extent_json(&extent.grown(radius)),
+    })
+    .to_string()
+}
+
 /// 🔴 **Does the whole set fit the machine's travel — and if not, what would?**
 ///
 /// The union extent from [`layout_extent`], handed to
@@ -1261,4 +1302,47 @@ pub fn setup_facts_for_import_many_json(
     let cell = if sim_cell_mm > 0.0 { sim_cell_mm } else { 0.6 };
     let a = twobee_cam::setup::setup_for_import_many(&sources, &cfg, cell);
     serde_json::to_string(&a).unwrap_or_else(|e| err(&e.to_string()))
+}
+
+#[cfg(test)]
+mod parts_extent_tests {
+    use super::*;
+
+    fn square(name: &str, x: f64, y: f64, w: f64, h: f64) -> String {
+        format!(
+            r#"{{"name":"{name}","outer":{{"closed":true,"verts":[{{"x":{x},"y":{y},"bulge":0}},{{"x":{x1},"y":{y},"bulge":0}},{{"x":{x1},"y":{y1},"bulge":0}},{{"x":{x},"y":{y1},"bulge":0}}]}},"inners":[]}}"#,
+            x1 = x + w,
+            y1 = y + h
+        )
+    }
+
+    /// P10: placed parts are measured where they are. `layout_extent` with the same
+    /// parts and the drawing's offset moves them; this must not.
+    #[test]
+    fn parts_extent_reports_parts_where_they_are() {
+        let parts = format!("[{}]", square("a/p", 140.0, 60.0, 30.0, 80.0));
+        let v: serde_json::Value = serde_json::from_str(&parts_extent(&parts, 3.0)).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["extent"]["min_x"], 140.0);
+        assert_eq!(v["extent"]["min_y"], 60.0);
+        assert_eq!(v["extent"]["width_mm"], 30.0);
+        assert_eq!(v["extent"]["height_mm"], 80.0);
+        assert_eq!(v["cut_extent"]["min_x"], 137.0);
+        assert_eq!(v["cut_extent"]["width_mm"], 36.0);
+        // The old route: the same parts re-placed at their offset and turned again.
+        let drawings = format!(r#"[{{"id":"a","x_mm":40,"y_mm":10,"rotation_deg":90,"parts":{parts}}}]"#);
+        let old: serde_json::Value = serde_json::from_str(&layout_extent(&drawings, 3.0)).unwrap();
+        assert_eq!(old["ok"], true, "{old}");
+        assert_ne!(old["extent"]["min_x"], 140.0, "layout_extent moves placed parts (that is the P10 defect)");
+        assert_eq!(old["extent"]["width_mm"], 80.0, "and turns them again: width and height swap");
+    }
+
+    #[test]
+    fn no_parts_and_bad_radius_are_refused() {
+        let v: serde_json::Value = serde_json::from_str(&parts_extent("[]", 3.0)).unwrap();
+        assert_eq!(v["ok"], false);
+        let v: serde_json::Value =
+            serde_json::from_str(&parts_extent(&format!("[{}]", square("p", 0.0, 0.0, 1.0, 1.0)), -1.0)).unwrap();
+        assert_eq!(v["ok"], false);
+    }
 }

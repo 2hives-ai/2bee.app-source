@@ -130,66 +130,6 @@ export function tools_for_machine(collet_mm, spares_json) {
     }
 }
 
-function passArray8ToWasm0(arg, malloc) {
-    const ptr = malloc(arg.length * 1, 1) >>> 0;
-    getUint8ArrayMemory0().set(arg, ptr / 1);
-    WASM_VECTOR_LEN = arg.length;
-    return ptr;
-}
-
-function isLikeNone(x) {
-    return x === undefined || x === null;
-}
-/**
- * 🔴 **N drawings, placed, checked against each other, and posted — or
- * refused.**
- *
- * # The bytes
- *
- * `blobs` is every drawing's file content CONCATENATED, and each descriptor
- * carries its own `byte_len`. The lengths must sum to exactly `blobs.len()`, and
- * a mismatch is **REFUSED** rather than truncated or padded: slicing on from a
- * wrong length hands the parser one file's tail joined to the next file's head,
- * and that composite still parses into *something* — a drawing built from two
- * files, which posts and cuts.
- *
- * A concatenated buffer rather than an array of arrays because this boundary
- * takes `&[u8]` and nothing else; an STL is routinely megabytes and must not be
- * base64'd through a JSON string on every re-plan.
- *
- * # Reading the answer
- *
- * The same [`twobee_cam::fixtures::Report`] every other planning export returns.
- * **`ok: false` means no program**, and `gcode` is empty on every such path —
- * including the overlap refusal, which is the one this export exists for.
- * `refusals` then holds one sentence per condemned pair, naming both parts.
- * @param {string} drawings_json
- * @param {Uint8Array} blobs
- * @param {string} config_json
- * @param {number} sim_cell_mm
- * @param {number | null} [surface_cell_mm]
- * @param {number | null} [mesh_budget_tris]
- * @returns {string}
- */
-export function plan_import_many(drawings_json, blobs, config_json, sim_cell_mm, surface_cell_mm, mesh_budget_tris) {
-    let deferred4_0;
-    let deferred4_1;
-    try {
-        const ptr0 = passStringToWasm0(drawings_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passArray8ToWasm0(blobs, wasm.__wbindgen_malloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ptr2 = passStringToWasm0(config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len2 = WASM_VECTOR_LEN;
-        const ret = wasm.plan_import_many(ptr0, len0, ptr1, len1, ptr2, len2, sim_cell_mm, !isLikeNone(surface_cell_mm), isLikeNone(surface_cell_mm) ? 0 : surface_cell_mm, isLikeNone(mesh_budget_tris) ? 0x100000001 : (mesh_budget_tris) >>> 0);
-        deferred4_0 = ret[0];
-        deferred4_1 = ret[1];
-        return getStringFromWasm0(ret[0], ret[1]);
-    } finally {
-        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
-    }
-}
-
 /**
  * @returns {string}
  */
@@ -262,48 +202,31 @@ export function drawing_verdicts(config_json, drawings_json) {
 }
 
 /**
- * 🔴 **Does the whole set fit the machine's travel — and if not, what would?**
+ * The extent of `parts` **exactly where they already are**: no placement, no
+ * rotation, nothing moved. `parts_json` is a `DrawingPart[]`, typically one
+ * drawing's slice of `Report.drawing`, which the core has ALREADY placed and
+ * turned (workpiece frame).
  *
- * The union extent from [`layout_extent`], handed to
- * `core/src/placement.rs::plan_datum_shift`, which owns this question. Nothing
- * is decided here.
+ * 🔴 Why this exists (bug hunt 2026-12-01 P10): auto-placement fed those placed
+ * parts back into [`layout_extent`] with the drawing's offset and rotation, so
+ * the core applied both a second time. `PlacedDrawing::at` always sets an
+ * absolute corner, so `layout_extent` cannot say where placed parts ARE; this
+ * can. Same arc-aware `Extent::from_parts` the layout uses, so the host does not
+ * grow a second extent implementation.
  *
- * # Reading the answer
- *
- * `placement` is a **tagged union on `outcome`**, never a boolean:
- *
- * * `already_inside` — `{ extent }`. The program is inside travel as it stands.
- *   Nothing is offered because there is nothing to offer.
- * * `shift_datum` — `{ dx_mm, dy_mm, current, shifted }`. A datum shift would
- *   put the whole program inside travel. **Offer it; do not apply it** — see
- *   [`SHIFT_IS_OFFERED_NEVER_APPLIED`]. Applying it means adding `dx_mm` to the
- *   workpiece's `origin_x_mm` and `dy_mm` to its `origin_y_mm`, and that is a
- *   decision about the CLAMPS, which no program can see.
- * * `will_not_fit` — `{ current, overhangs }`. One `overhang` per failing axis,
- *   naming the axis and by how much, and **carrying no shift at all**. Both
- *   axes can fail at once and that is two facts, not one. Do not build a shift
- *   out of it — see [`THE_THREE_OUTCOMES_ARE_DIFFERENT_FACTS`].
- *
- * `describe` on the placement is the core's own sentence, worded so a refusal
- * names the axis and the overhang rather than saying "it does not fit", which
- * is not something anyone can act on.
- *
- * ⚠ Travel, not workpiece. The machine reaching every coordinate and the material
- * being big enough are different questions; this answers the first only.
- * @param {string} drawings_json
+ * `cut_extent` is grown by `tool_radius_mm` (no default; see [`NO_TOOL_RADIUS`]).
+ * No parts is a refusal, never a zero extent (see [`EMPTY_SHEET`]).
+ * @param {string} parts_json
  * @param {number} tool_radius_mm
- * @param {number} margin_mm
- * @param {number} travel_x_mm
- * @param {number} travel_y_mm
  * @returns {string}
  */
-export function plan_placement(drawings_json, tool_radius_mm, margin_mm, travel_x_mm, travel_y_mm) {
+export function parts_extent(parts_json, tool_radius_mm) {
     let deferred2_0;
     let deferred2_1;
     try {
-        const ptr0 = passStringToWasm0(drawings_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const ptr0 = passStringToWasm0(parts_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.plan_placement(ptr0, len0, tool_radius_mm, margin_mm, travel_x_mm, travel_y_mm);
+        const ret = wasm.parts_extent(ptr0, len0, tool_radius_mm);
         deferred2_0 = ret[0];
         deferred2_1 = ret[1];
         return getStringFromWasm0(ret[0], ret[1]);
@@ -338,6 +261,46 @@ export function stock_fit(size_x_mm, size_y_mm, rotation_deg, travel_x_mm, trave
     }
 }
 
+function passArray8ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 1, 1) >>> 0;
+    getUint8ArrayMemory0().set(arg, ptr / 1);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
+}
+/**
+ * [`setup_facts_for_import_json`] for N placed drawings — the same arguments,
+ * parsed by the same helper, as [`plan_import_many`] (`drawings_json, blobs,
+ * config_json, sim_cell_mm`), planned by the same `plan_report_import_many`.
+ *
+ * 🔴 This is the one to pair with a plan made through `planImportMany` — the
+ * path the app plans EVERY import through. A drawing dragged or turned on the
+ * workpiece is a different program from the bytes planned as drawn, and only
+ * this export sees that placement.
+ * @param {string} drawings_json
+ * @param {Uint8Array} blobs
+ * @param {string} config_json
+ * @param {number} sim_cell_mm
+ * @returns {string}
+ */
+export function setup_facts_for_import_many_json(drawings_json, blobs, config_json, sim_cell_mm) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(drawings_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(blobs, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.setup_facts_for_import_many_json(ptr0, len0, ptr1, len1, ptr2, len2, sim_cell_mm);
+        deferred4_0 = ret[0];
+        deferred4_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
 /**
  * How much clear material two parts must have between them, for this cutter.
  *
@@ -366,6 +329,9 @@ export function clearance_for(cutter_diameter_mm, margin_mm) {
     }
 }
 
+function isLikeNone(x) {
+    return x === undefined || x === null;
+}
 /**
  * Plan a job from a drawing the user supplied, as TEXT.
  *
@@ -610,6 +576,57 @@ export function plan_import_bytes(data, format, z_section_mm, config_json, sim_c
 }
 
 /**
+ * 🔴 **Does the whole set fit the machine's travel — and if not, what would?**
+ *
+ * The union extent from [`layout_extent`], handed to
+ * `core/src/placement.rs::plan_datum_shift`, which owns this question. Nothing
+ * is decided here.
+ *
+ * # Reading the answer
+ *
+ * `placement` is a **tagged union on `outcome`**, never a boolean:
+ *
+ * * `already_inside` — `{ extent }`. The program is inside travel as it stands.
+ *   Nothing is offered because there is nothing to offer.
+ * * `shift_datum` — `{ dx_mm, dy_mm, current, shifted }`. A datum shift would
+ *   put the whole program inside travel. **Offer it; do not apply it** — see
+ *   [`SHIFT_IS_OFFERED_NEVER_APPLIED`]. Applying it means adding `dx_mm` to the
+ *   workpiece's `origin_x_mm` and `dy_mm` to its `origin_y_mm`, and that is a
+ *   decision about the CLAMPS, which no program can see.
+ * * `will_not_fit` — `{ current, overhangs }`. One `overhang` per failing axis,
+ *   naming the axis and by how much, and **carrying no shift at all**. Both
+ *   axes can fail at once and that is two facts, not one. Do not build a shift
+ *   out of it — see [`THE_THREE_OUTCOMES_ARE_DIFFERENT_FACTS`].
+ *
+ * `describe` on the placement is the core's own sentence, worded so a refusal
+ * names the axis and the overhang rather than saying "it does not fit", which
+ * is not something anyone can act on.
+ *
+ * ⚠ Travel, not workpiece. The machine reaching every coordinate and the material
+ * being big enough are different questions; this answers the first only.
+ * @param {string} drawings_json
+ * @param {number} tool_radius_mm
+ * @param {number} margin_mm
+ * @param {number} travel_x_mm
+ * @param {number} travel_y_mm
+ * @returns {string}
+ */
+export function plan_placement(drawings_json, tool_radius_mm, margin_mm, travel_x_mm, travel_y_mm) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ptr0 = passStringToWasm0(drawings_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.plan_placement(ptr0, len0, tool_radius_mm, margin_mm, travel_x_mm, travel_y_mm);
+        deferred2_0 = ret[0];
+        deferred2_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
  * The sourced spoilboard catalogue, for a host that has to draw a picker.
  *
  * 🔴 IT IS THE CORE'S LIST OR IT IS A SECOND LIST. `core/src/spoilboards.rs`
@@ -727,57 +744,6 @@ export function setup_facts_json(job, plant, config_json, sim_cell_mm) {
 }
 
 /**
- * [`setup_facts_for_import_json`] for N placed drawings — the same arguments,
- * parsed by the same helper, as [`plan_import_many`] (`drawings_json, blobs,
- * config_json, sim_cell_mm`), planned by the same `plan_report_import_many`.
- *
- * 🔴 This is the one to pair with a plan made through `planImportMany` — the
- * path the app plans EVERY import through. A drawing dragged or turned on the
- * workpiece is a different program from the bytes planned as drawn, and only
- * this export sees that placement.
- * @param {string} drawings_json
- * @param {Uint8Array} blobs
- * @param {string} config_json
- * @param {number} sim_cell_mm
- * @returns {string}
- */
-export function setup_facts_for_import_many_json(drawings_json, blobs, config_json, sim_cell_mm) {
-    let deferred4_0;
-    let deferred4_1;
-    try {
-        const ptr0 = passStringToWasm0(drawings_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passArray8ToWasm0(blobs, wasm.__wbindgen_malloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ptr2 = passStringToWasm0(config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len2 = WASM_VECTOR_LEN;
-        const ret = wasm.setup_facts_for_import_many_json(ptr0, len0, ptr1, len1, ptr2, len2, sim_cell_mm);
-        deferred4_0 = ret[0];
-        deferred4_1 = ret[1];
-        return getStringFromWasm0(ret[0], ret[1]);
-    } finally {
-        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
-    }
-}
-
-/**
- * Version of the core and of the G-code contract it emits.
- * @returns {string}
- */
-export function version() {
-    let deferred1_0;
-    let deferred1_1;
-    try {
-        const ret = wasm.version();
-        deferred1_0 = ret[0];
-        deferred1_1 = ret[1];
-        return getStringFromWasm0(ret[0], ret[1]);
-    } finally {
-        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
-    }
-}
-
-/**
  * The physical setup for ONE IMPORTED drawing — the Make step's checklist for
  * a design the browser meshed, sectioned and planned.
  *
@@ -815,6 +781,73 @@ export function setup_facts_for_import_json(data, format, z_section_mm, config_j
         const ptr2 = passStringToWasm0(config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len2 = WASM_VECTOR_LEN;
         const ret = wasm.setup_facts_for_import_json(ptr0, len0, ptr1, len1, !isLikeNone(z_section_mm), isLikeNone(z_section_mm) ? 0 : z_section_mm, ptr2, len2, sim_cell_mm);
+        deferred4_0 = ret[0];
+        deferred4_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
+ * Version of the core and of the G-code contract it emits.
+ * @returns {string}
+ */
+export function version() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.version();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
+ * 🔴 **N drawings, placed, checked against each other, and posted — or
+ * refused.**
+ *
+ * # The bytes
+ *
+ * `blobs` is every drawing's file content CONCATENATED, and each descriptor
+ * carries its own `byte_len`. The lengths must sum to exactly `blobs.len()`, and
+ * a mismatch is **REFUSED** rather than truncated or padded: slicing on from a
+ * wrong length hands the parser one file's tail joined to the next file's head,
+ * and that composite still parses into *something* — a drawing built from two
+ * files, which posts and cuts.
+ *
+ * A concatenated buffer rather than an array of arrays because this boundary
+ * takes `&[u8]` and nothing else; an STL is routinely megabytes and must not be
+ * base64'd through a JSON string on every re-plan.
+ *
+ * # Reading the answer
+ *
+ * The same [`twobee_cam::fixtures::Report`] every other planning export returns.
+ * **`ok: false` means no program**, and `gcode` is empty on every such path —
+ * including the overlap refusal, which is the one this export exists for.
+ * `refusals` then holds one sentence per condemned pair, naming both parts.
+ * @param {string} drawings_json
+ * @param {Uint8Array} blobs
+ * @param {string} config_json
+ * @param {number} sim_cell_mm
+ * @param {number | null} [surface_cell_mm]
+ * @param {number | null} [mesh_budget_tris]
+ * @returns {string}
+ */
+export function plan_import_many(drawings_json, blobs, config_json, sim_cell_mm, surface_cell_mm, mesh_budget_tris) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(drawings_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(blobs, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.plan_import_many(ptr0, len0, ptr1, len1, ptr2, len2, sim_cell_mm, !isLikeNone(surface_cell_mm), isLikeNone(surface_cell_mm) ? 0 : surface_cell_mm, isLikeNone(mesh_budget_tris) ? 0x100000001 : (mesh_budget_tris) >>> 0);
         deferred4_0 = ret[0];
         deferred4_1 = ret[1];
         return getStringFromWasm0(ret[0], ret[1]);
