@@ -14,6 +14,7 @@ const CLEAN: GateInput = {
   jobToolIds: ['em6'],
   ownedToolIds: ['em6'],
   material: 'Plywood',
+  materialStated: true,
   materialLibrary: ['Plywood', 'MDF'],
   thicknessMm: 18,
   machine: { name: 'cnc-sim', check: 'simulated' },
@@ -93,4 +94,15 @@ test('G-FIXTURE lists the no-probe clamp warning and still PASSES (a stated warn
   const g = runGates({ ...CLEAN, clampPhases: { phases: 2, moves: 1, warnings: [w] } }).find((x) => x.id === 'fixture')!;
   assert.equal(g.state, 'PASS');
   assert.ok(g.why.includes(`Warning: ${w}.`), g.why);
+});
+
+// Bug hunt 2026-12-01 P9: 2bee.cnc planned with the store's placeholder "Plywood" when nobody had
+// chosen a material, and this gate PASSED because "Plywood" is in the library. An aluminium sheet
+// then ran at plywood feeds (~2.9x). The Make step already refused this (`operatorMaterial`).
+test('a material nobody chose fails the material gate, even when the placeholder is in the library', () => {
+  const g = runGates({ ...CLEAN, materialStated: false }).find((x) => x.id === 'material')!;
+  assert.equal(g.state, 'FAIL');
+  assert.match(g.why, /no material has been chosen/i);
+  assert.equal(mayRun(runGates({ ...CLEAN, materialStated: false })), false);
+  assert.equal(mayTest(runGates({ ...CLEAN, materialStated: false })), false, 'an air test still runs at the planned feeds');
 });

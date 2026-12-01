@@ -4063,6 +4063,8 @@ test.describe('2bee.slicer', () => {
     // Move the copy, and the same two parts cut.
     await page.getByTestId('drawing-x-1').fill('400');
     await expect(page.getByTestId('status')).toHaveText('runnable', { timeout: 30_000 });
+    // P9: Download also needs a material a person chose (not the picker's starting value).
+    await page.getByTestId('material').selectOption('Plywood');
     await expect(page.getByTestId('download')).toBeEnabled();
   });
   test('the cutter at the head has its own layer chip, and hiding it changes the canvas', async ({
@@ -5627,7 +5629,7 @@ test('theme toggle switches between light and dark', async ({ page }) => {
 
 // ── J2: Download filename ──────────────────────────────────────────────────
 
-test('the .nc download button is enabled when a report exists', async ({ page }) => {
+test('the .nc download button is enabled when a report exists and a material was chosen', async ({ page }) => {
   await page.goto('/?fixtures=1');
   await readyRunnable(page);
   await expect(page.getByTestId('status')).toHaveText('runnable');
@@ -5638,8 +5640,11 @@ test('the .nc download button is enabled when a report exists', async ({ page })
     await header.click();
     await page.waitForTimeout(300);
   }
-  // The download button should be enabled when a report exists
+  // Bug hunt 2026-12-01 P9: the store starts on a placeholder "Plywood" that nobody chose, and
+  // the file goes to gSender with feeds for it. Disabled until a person picks the material.
   const btn = page.getByTestId('download');
+  await expect(btn).toBeDisabled();
+  await page.getByTestId('material').selectOption('Plywood');
   await expect(btn).toBeEnabled();
 });
 

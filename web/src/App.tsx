@@ -1718,7 +1718,7 @@ export default function App() {
     originX, setOriginX,
     originY, setOriginY,
     rotation, setRotation,
-    material, setMaterial,
+    material, setMaterial, materialStated,
     workpieceMaterialFacet, setWorkpieceMaterialFacet,
     toolIds, setToolIds,
     extraTools, setExtraTools,
@@ -5562,6 +5562,7 @@ export default function App() {
     jobToolIds: toolIds,
     ownedToolIds: ownedIds,
     material,
+    materialStated,
     materialLibrary: lib ? materialLibrary : null,
     thicknessMm: thickness,
     ...(report?.clamp_phases && report.clamp_phases.length > 1
@@ -8998,12 +8999,15 @@ export default function App() {
             <label className="field">
               <span>Material</span>
               <select
-                value={material}
+                /* P9: '' until a person chooses, so the starting value cannot read as a choice and
+                   picking the shown material is a real change. */
+                value={materialStated ? material : ''}
                 onChange={(e) => { pushSnapshot(); setMaterial(e.target.value); }}
                 data-testid="material"
                 disabled={!lib}
               >
-                {materialLibrary.includes(material) ? null : (
+                {materialStated ? null : <option value="" disabled>Choose the material on the table</option>}
+                {!materialStated || materialLibrary.includes(material) ? null : (
                   <option value={material}>
                     {material}
                     {lib ? ' — NOT in this build’s planner' : ''}
@@ -11692,11 +11696,12 @@ export default function App() {
               <div className="cnc-run-row">
                 <select
                   id="cnc-material-pick"
-                  value={material}
+                  value={materialStated ? material : ''}
                   disabled={!lib}
                   onChange={(e) => { pushSnapshot(); setMaterial(e.target.value); }}
                 >
-                  {materialLibrary.includes(material) ? null : <option value={material}>{material}{lib ? ' — not in the planner' : ''}</option>}
+                  {materialStated ? null : <option value="" disabled>Choose the material on the table</option>}
+                  {!materialStated || materialLibrary.includes(material) ? null : <option value={material}>{material}{lib ? ' — not in the planner' : ''}</option>}
                   {materialLibrary.map((m) => (
                     <option key={m} value={m}>{m}</option>
                   ))}
@@ -11956,7 +11961,14 @@ export default function App() {
                       this would save a `.nc` computed from settings the operator
                       has already changed — with the panel next to it showing the
                       new numbers. */}
-                  <button onClick={download} disabled={!report.gcode || busy} data-testid="download">
+                  {/* P9 (bug hunt 2026-12-01): not while the material is the picker's starting value.
+                      The file goes to gSender/CNCjs, and the material scales every feed in it. */}
+                  <button
+                    onClick={download}
+                    disabled={!report.gcode || busy || !materialStated}
+                    title={materialStated ? undefined : 'Choose the material on the table first. It scales every feed in this file.'}
+                    data-testid="download"
+                  >
                     Download .nc
                   </button>
                   <button onClick={() => setShowGcode(!showGcode)} data-testid="toggle-gcode">

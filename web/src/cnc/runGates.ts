@@ -53,6 +53,12 @@ export interface GateInput {
   jobToolIds: string[];
   ownedToolIds: string[];
   material: string;
+  /**
+   * False while `material` is the store's placeholder and no person has chosen one.
+   * Bug hunt 2026-12-01 P9: the gate passed on the placeholder "Plywood" because it is in the
+   * library, so an aluminium sheet was planned and run at plywood feeds (~2.9x).
+   */
+  materialStated: boolean;
   /** null = the planner's material list has not loaded. */
   materialLibrary: string[] | null;
   thicknessMm: number;
@@ -164,6 +170,8 @@ export function runGates(i: GateInput): Gate[] {
     guards: 'feeds, speeds and depths computed for a material or thickness that is not on the table',
     ...(!(Number.isFinite(i.thicknessMm) && i.thicknessMm > 0)
       ? { state: 'FAIL' as const, why: 'The thickness is not a positive number.' }
+      : !i.materialStated
+        ? { state: 'FAIL' as const, why: `No material has been chosen. "${i.material}" is only the starting value of the picker, and it scales every feed in the program. Choose the material on the table.` }
       : i.materialLibrary === null
         ? { state: 'PENDING' as const, why: "The planner's material list has not loaded." }
         : !i.materialLibrary.includes(i.material)
