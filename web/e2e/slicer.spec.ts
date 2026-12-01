@@ -5260,6 +5260,12 @@ test.describe('2bee.slicer', () => {
      *   sim: cell=0.6mm gouge=0 uncut=0 spoilboard=2278 below_sheet=over-spoilboard:0
      *        past-spoilboard-edge:2278 spoilboard-undeclared:0
      *
+     * ⚠ 2330 SINCE ab2b4b3c00 (bug hunt 2026-12-01 P3): Climb was emitted as conventional, so every
+     * default profile ran the other way round. Re-measured on the Mac Pro 2026-12-02 from HEAD's CLI:
+     * the config above gives past-spoilboard-edge:2330; the same config plus
+     * "op":{"direction":"Conventional"} (the old traversal) gives 2278. The count moved with the
+     * traversal, not with a new defect.
+     *
      * ⚠ 2204 UNTIL 2026-11-15, and that number was measured ON A DEFECT: 06a2cc8e4d fixed tabs that were cut as
      * long wedges ("every tabbed profile, default settings"), which moves this count to 2277 on the old recipe and
      * 2278 on the config the browser actually sends (probe off, re-reference by hand — bac988e441). Re-measured
@@ -5304,8 +5310,8 @@ test.describe('2bee.slicer', () => {
     await expect(page.getByTestId('spoilboard-strike')).toContainText('PAST THE EDGE');
 
     // The measurement, from the two runs above.
-    await expect(past).toHaveText('2278');
-    await expect(page.getByTestId('spoilboard-past')).toHaveText('2278');
+    await expect(past).toHaveText('2330');
+    await expect(page.getByTestId('spoilboard-past')).toHaveText('2330');
   });
 
   test('the bare reach says WHICH of the two kinds of nothing it is', async ({ page }) => {

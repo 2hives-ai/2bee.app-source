@@ -6812,7 +6812,11 @@ mod off_material_tests {
             "BARE SPOILBOARD",
             "frame",
             "NO CHECK IN THIS CORE ASSERTS ONE",
-            "Y47.000",
+            // The FIRST off-material move names one coordinate 3 mm past an
+            // edge. It read Y47 while every Climb profile was traversed the
+            // conventional way round; since the 2026-12-01 direction fix
+            // (bug hunt P3) the loop runs clockwise and the first one is X47.
+            "X47.000",
         ] {
             assert!(strike.contains(needle), "the strike does not say `{needle}`: {strike}");
         }
@@ -6825,7 +6829,8 @@ mod off_material_tests {
             .lines()
             .find(|l| l.contains("off material:"))
             .unwrap_or_else(|| panic!("the program does not carry the strike:\n{gcode}"));
-        assert!(comment.contains("Y47.000"), "the program comment does not say where: {comment}");
+        // X47 since the 2026-12-01 direction fix; see the strike's needle above.
+        assert!(comment.contains("X47.000"), "the program comment does not say where: {comment}");
         // The post rewrites parens to `_`; a mangled comment means the text was
         // written with characters grblHAL's parser cannot nest.
         assert!(!comment.contains('_'), "the comment came through the sanitiser mangled: {comment}");

@@ -2803,6 +2803,47 @@ impl JobConfig {
         }
 
         if let Some(o) = &self.op {
+            // 🔴 An unrecognised spelling used to become a DEFAULT (bug hunt
+            // 2026-12-01, P20): "Plnge" -> Ramp, "Convntional" -> Climb, and
+            // "Cornr" -> NO corner relief, so a socket came off with round
+            // corners and nothing said why. Now the field is left as it was and
+            // the bad value is named once.
+            let entry = o.entry.as_deref().and_then(|e| match e {
+                "Plunge" => Some(EntryMode::Plunge),
+                "Ramp" => Some(EntryMode::Ramp),
+                "Helix" => Some(EntryMode::Helix),
+                other => {
+                    built.notes.push(format!(
+                        "config op.entry \"{other}\" is not an entry mode (Plunge, Ramp, Helix) — \
+                         IGNORED; every operation keeps the entry it had"
+                    ));
+                    None
+                }
+            });
+            let direction = o.direction.as_deref().and_then(|d| match d {
+                "Climb" => Some(Direction::Climb),
+                "Conventional" => Some(Direction::Conventional),
+                other => {
+                    built.notes.push(format!(
+                        "config op.direction \"{other}\" is not a direction (Climb, Conventional) \
+                         — IGNORED; every operation keeps the direction it had"
+                    ));
+                    None
+                }
+            });
+            let dogbone = o.dogbone.as_deref().and_then(|d| match d {
+                "Corner" => Some(DogboneStyle::Corner),
+                "TBoneX" => Some(DogboneStyle::TBoneX),
+                "TBoneY" => Some(DogboneStyle::TBoneY),
+                "None" => Some(DogboneStyle::None),
+                other => {
+                    built.notes.push(format!(
+                        "config op.dogbone \"{other}\" is not a corner relief (Corner, TBoneX, \
+                         TBoneY, None) — IGNORED; every operation keeps the relief it had"
+                    ));
+                    None
+                }
+            });
             for op in &mut built.job.operations {
                 let p = &mut op.params;
                 set!(p.depth_per_pass_mm, o.depth_per_pass_mm);
@@ -2817,30 +2858,18 @@ impl JobConfig {
                     set!(p.lead_mm, o.lead_mm);
                 }
                 set!(p.peck_depth_mm, o.peck_depth_mm);
-                if let Some(e) = &o.entry {
-                    p.entry = match e.as_str() {
-                        "Plunge" => EntryMode::Plunge,
-                        "Helix" => EntryMode::Helix,
-                        _ => EntryMode::Ramp,
-                    };
+                if let Some(e) = entry {
+                    p.entry = e;
                 }
-                if let Some(d) = &o.direction {
-                    p.direction = match d.as_str() {
-                        "Conventional" => Direction::Conventional,
-                        _ => Direction::Climb,
-                    };
+                if let Some(d) = direction {
+                    p.direction = d;
                 }
                 // Relief only applies where the job already asked for it: a
                 // global switch would bore reliefs into the corners of every
                 // outside profile, which removes material the part needs.
                 if p.dogbone != DogboneStyle::None {
-                    if let Some(d) = &o.dogbone {
-                        p.dogbone = match d.as_str() {
-                            "Corner" => DogboneStyle::Corner,
-                            "TBoneX" => DogboneStyle::TBoneX,
-                            "TBoneY" => DogboneStyle::TBoneY,
-                            _ => DogboneStyle::None,
-                        };
+                    if let Some(d) = dogbone {
+                        p.dogbone = d;
                     }
                 }
                 // A pocket clearing pass has tabs deliberately off; a config
@@ -9999,5 +10028,196 @@ mod tool_change_reaches_the_report_tests {
         .expect("a report written before these fields existed must still parse");
         assert!(r.tool_change_seconds.is_none());
         assert!(!r.tool_change_rate_declared, "an absent flag defaulted to the stronger claim");
+    }
+}
+
+// ===========================================================================
+//  RED regression tests — bug hunt 2026-12-01
+// ===========================================================================
+//
+// 🔴 Each test below FAILS on the code it was written against, on purpose: it
+// pins a defect found in the bug hunt of 2026-12-01 and goes green only when
+// that defect is fixed. Asserted on the emitted program or the report a host
+// prints, never on the setting that was supposed to produce it.
+#[cfg(test)]
+mod bug_hunt_2026_12_01 {
+    use super::*;
+
+    fn report_with(job: &str, cfg: &str) -> Report {
+        let mut j = build(job, JobPlant::None).unwrap();
+        serde_json::from_str::<JobConfig>(cfg).expect("test config must parse").apply(&mut j);
+        report_of(&j, 0.6)
+    }
+
+    /// Every `G0` block that moves X or Y while the (modal) Z is at or below the
+    /// workpiece top. Reads the emitted G-code, not the plan.
+    fn rapids_at_or_below_top(gcode: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut motion = -1.0_f64;
+        let mut canned = false;
+        let mut z = f64::NAN;
+        for raw in gcode.lines() {
+            let mut line = String::new();
+            let mut depth = 0;
+            for ch in raw.chars() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    ';' if depth == 0 => break,
+                    _ if depth == 0 => line.push(ch),
+                    _ => {}
+                }
+            }
+            let chars: Vec<char> = line.to_ascii_uppercase().chars().collect();
+            let mut i = 0;
+            let mut moves_xy = false;
+            let mut line_z: Option<f64> = None;
+            while i < chars.len() {
+                let c = chars[i];
+                if !c.is_ascii_alphabetic() {
+                    i += 1;
+                    continue;
+                }
+                let mut k = i + 1;
+                while k < chars.len() && (chars[k] == ' ') {
+                    k += 1;
+                }
+                let start = k;
+                while k < chars.len() && (chars[k].is_ascii_digit() || chars[k] == '.' || chars[k] == '-' || chars[k] == '+') {
+                    k += 1;
+                }
+                let v: Option<f64> = chars[start..k].iter().collect::<String>().parse().ok();
+                match (c, v) {
+                    ('G', Some(g)) if [0.0, 1.0, 2.0, 3.0].contains(&g) => motion = g,
+                    ('G', Some(g)) if (38.0..39.0).contains(&g) || (73.0..90.0).contains(&g) => motion = -1.0,
+                    ('X' | 'Y', Some(_)) => moves_xy = true,
+                    ('Z', Some(v)) => line_z = Some(v),
+                    _ => {}
+                }
+                if c == 'G' {
+                    if let Some(g) = v {
+                        // The post writes `G98` canned cycles: their Z word is the
+                        // hole BOTTOM, and the tool returns to the initial Z.
+                        if g == 73.0 || (81.0..90.0).contains(&g) {
+                            canned = true;
+                        } else if g == 80.0 || [0.0, 1.0, 2.0, 3.0].contains(&g) {
+                            canned = false;
+                        }
+                    }
+                }
+                i = k.max(i + 1);
+            }
+            if let Some(v) = line_z {
+                if !canned {
+                    z = v;
+                }
+            }
+            if motion == 0.0 && moves_xy && z <= 1e-9 {
+                out.push(raw.trim().to_string());
+            }
+        }
+        out
+    }
+
+    // Bug hunt 2026-12-01: machine.safe_z_mm <= 0 is accepted, and every rapid between cuts drags the cutter through the work.
+    #[test]
+    fn a_safe_z_at_or_below_the_workpiece_top_is_refused_or_never_rapids_through_the_work() {
+        // Control first: the default safe Z emits rapids, and none of them is low.
+        let clean = report_with("plate", "{}");
+        assert!(clean.ok, "premise: the plate job plans clean: {:?}", clean.refusals);
+        assert!(clean.gcode.lines().any(|l| l.starts_with("G0") && (l.contains('X') || l.contains('Y'))),
+            "premise: the program contains XY rapids for the checker to read");
+        let control = rapids_at_or_below_top(&clean.gcode);
+        assert!(control.is_empty(), "control: default safe Z must read clean, flagged {control:?}");
+
+        let mut bad = Vec::new();
+        for safe in ["-2", "0"] {
+            let r = report_with("plate", &format!(r#"{{"machine":{{"safe_z_mm":{safe}}}}}"#));
+            let refused_by_name = !r.ok
+                && r.gcode.is_empty()
+                && r.refusals.iter().chain(r.errors.iter()).any(|e| e.to_ascii_lowercase().contains("safe"));
+            if refused_by_name {
+                continue;
+            }
+            let low = rapids_at_or_below_top(&r.gcode);
+            if !low.is_empty() {
+                bad.push(format!(
+                    "safe_z_mm {safe}: ok={}, {} XY rapid(s) at or below the workpiece top, e.g. {:?}",
+                    r.ok,
+                    low.len(),
+                    low.iter().take(3).collect::<Vec<_>>()
+                ));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "every link move drags the cutter through the work at rapid feed: {bad:#?}"
+        );
+    }
+
+    // Bug hunt 2026-12-01: an unknown entry/direction/dogbone string silently became a default value.
+    #[test]
+    fn an_unrecognised_entry_direction_or_relief_is_named_and_changes_nothing() {
+        // entry: an op set to Plunge must stay Plunge when the config misspells it.
+        let mut j = build("plate", JobPlant::None).unwrap();
+        for op in &mut j.job.operations {
+            op.params.entry = EntryMode::Plunge;
+            op.params.direction = Direction::Conventional;
+        }
+        serde_json::from_str::<JobConfig>(r#"{"op":{"entry":"Plnge","direction":"Convntional"}}"#)
+            .unwrap()
+            .apply(&mut j);
+        let entries: Vec<EntryMode> = j.job.operations.iter().map(|o| o.params.entry).collect();
+        let dirs: Vec<Direction> = j.job.operations.iter().map(|o| o.params.direction).collect();
+        assert!(
+            entries.iter().all(|e| *e == EntryMode::Plunge),
+            "entry \"Plnge\" silently REWROTE the entry mode to {entries:?} — a typo must leave \
+             the field alone"
+        );
+        assert!(j.notes.iter().any(|n| n.contains("Plnge")), "entry \"Plnge\" was not named in notes: {:?}", j.notes);
+        assert!(
+            dirs.iter().all(|d| *d == Direction::Conventional),
+            "direction \"Convntional\" silently REWROTE the direction to {dirs:?}"
+        );
+        assert!(j.notes.iter().any(|n| n.contains("Convntional")), "direction \"Convntional\" was not named: {:?}", j.notes);
+
+        // dogbone: the socket job asks for corner relief; a misspelling must not switch it OFF.
+        let mut s = build("socket", JobPlant::None).unwrap();
+        let had: Vec<String> = s
+            .job
+            .operations
+            .iter()
+            .filter(|o| o.params.dogbone != DogboneStyle::None)
+            .map(|o| o.name.clone())
+            .collect();
+        assert!(!had.is_empty(), "premise: the socket job has an operation with corner relief");
+        serde_json::from_str::<JobConfig>(r#"{"op":{"dogbone":"Cornr"}}"#).unwrap().apply(&mut s);
+        let after: Vec<DogboneStyle> = s
+            .job
+            .operations
+            .iter()
+            .filter(|o| had.contains(&o.name))
+            .map(|o| o.params.dogbone)
+            .collect();
+        assert!(
+            after.iter().all(|d| *d == DogboneStyle::Corner),
+            "dogbone \"Cornr\" silently turned corner relief OFF ({after:?}) — the socket comes off \
+             with round corners and the tenon will not seat"
+        );
+        assert!(s.notes.iter().any(|n| n.contains("Cornr")), "dogbone \"Cornr\" was not named: {:?}", s.notes);
+    }
+
+    // Bug hunt 2026-12-01: the lead arc goes right of travel on an ON-LINE pocket loop, i.e. into the finished pocket wall.
+    #[test]
+    fn a_lead_on_a_pocket_clearing_loop_does_not_gouge_the_pocket_wall() {
+        let clean = report_with("pocket", "{}");
+        assert_eq!(clean.sim.gouge, 0, "control: the pocket job without a lead simulates clean");
+        let r = report_with("pocket", r#"{"op":{"lead_mm":4}}"#);
+        assert_eq!(
+            r.sim.gouge, 0,
+            "lead_mm 4 on the pocket job: {} gouged cell(s), first {:?}, ok={} — the lead arc on a \
+             clearing loop runs into material that must survive",
+            r.sim.gouge, r.sim.first, r.ok
+        );
     }
 }

@@ -180,6 +180,48 @@ pub fn nonfinite_refusal(name: &str, path: &Toolpath) -> Option<Refusal> {
     })
 }
 
+/// Refuse a path with a RAPID that moves X or Y while the cutter is at or below
+/// the workpiece top (Z0) — read from the emitted moves (bug hunt 2026-12-01,
+/// P6). The setting that produced it is refused earlier
+/// ([`impossible_setting_refusal`]); this catches every other way to get there,
+/// because the simulator models a rapid as removing nothing (`sim.rs`,
+/// `a_rapid_removes_nothing`) and so reported `ok: true` on 12 of them.
+pub fn rapid_through_work_refusal(name: &str, path: &Toolpath) -> Option<Refusal> {
+    let mut cur: Option<Vec3> = None;
+    for (i, m) in path.moves.iter().enumerate() {
+        match m.kind {
+            MoveKind::Rapid => {
+                if let Some(p) = cur {
+                    let xy = (m.to.x - p.x).hypot(m.to.y - p.y) > 1e-9;
+                    if xy && (p.z <= 1e-9 || m.to.z <= 1e-9) {
+                        return Some(Refusal {
+                            what: name.to_string(),
+                            why: format!(
+                                "move {i} is a RAPID across the work at or below its top: from \
+                                 X{:.3} Y{:.3} Z{:.3} to X{:.3} Y{:.3} Z{:.3}. NOTHING was \
+                                 planned. A rapid there drags the cutter through the material at \
+                                 rapid feed. This is a defect in the CAM or the safe height, not \
+                                 in the drawing",
+                                p.x, p.y, p.z, m.to.x, m.to.y, m.to.z
+                            ),
+                        });
+                    }
+                }
+                cur = Some(m.to);
+            }
+            MoveKind::Feed | MoveKind::ArcCW | MoveKind::ArcCCW => cur = Some(m.to),
+            // A canned cycle returns to the height it started from (G98).
+            MoveKind::DrillCycle => {
+                if let Some(p) = cur {
+                    cur = Some(Vec3::new(m.to.x, m.to.y, p.z));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Area of an OUTER boundary a cutter of `radius_mm` running outside it cannot
 /// produce, beyond the rounded-inside-corner allowance — `(lost, allowance,
 /// concave corners)`, or `None` when nothing is lost. The model is described
@@ -499,6 +541,76 @@ fn tabs_hold_nothing_refusal(op: &Operation) -> Option<Refusal> {
     })
 }
 
+/// Finite settings that mean something IMPOSSIBLE, refused by name before a
+/// move exists (bug hunt 2026-12-01, P6/P18/P19).
+///
+/// * `machine.safe_z_mm <= 0` — Z0 is the workpiece top, so every link rapid
+///   between cuts would run AT or BELOW the surface: the cutter dragged through
+///   the work at rapid feed. Measured on `job plate` with `-2`: 12 XY rapids
+///   below the top, `ok: true`.
+/// * `depth_per_pass_mm <= 0` (profiles) — the depth schedule is empty, so the
+///   profile emits no cut at all and the part is never cut out, silently.
+/// * `tabs.min_spacing_mm <= 0` with derived tabs (`count == 0`) — the derived
+///   count is `perimeter / 0 = inf`, which panicked the planner with a capacity
+///   overflow (an abort in the release profile).
+fn impossible_setting_refusal(op: &Operation, machine: &Machine, profile: bool) -> Option<Refusal> {
+    if machine.safe_z_mm <= 0.0 {
+        return Some(Refusal {
+            what: "machine".to_string(),
+            why: format!(
+                "`machine.safe_z_mm` is {} — at or below the workpiece top (Z0). NOTHING was \
+                 planned. Every rapid between cuts runs at the safe height, so this program would \
+                 drag the cutter through the work at rapid feed. Set a safe height above the \
+                 work and above every clamp",
+                machine.safe_z_mm
+            ),
+        });
+    }
+    let p = &op.params;
+    if profile && p.depth_per_pass_mm <= 0.0 {
+        return Some(Refusal {
+            what: op.name.clone(),
+            why: format!(
+                "`depth_per_pass_mm` is {} — a pass must take a positive depth. NOTHING was \
+                 planned: with no positive step the depth schedule is empty and the profile \
+                 would cut nothing, so the part would never be cut out",
+                p.depth_per_pass_mm
+            ),
+        });
+    }
+    // P7: `finish_allowance_mm` moved the tool centre off the wall and NO
+    // finishing pass ever came back for it, so a positive allowance shipped the
+    // part oversize (a hole undersize) and a negative one cut into it. A
+    // finishing lap would need its own tabs, lead and entry; until that exists
+    // the setting is refused rather than half-honoured. OnLine cuts have no
+    // wall to leave stock on and never read it.
+    if profile && op.params.side != CutSide::OnLine && p.finish_allowance_mm != 0.0 {
+        return Some(Refusal {
+            what: op.name.clone(),
+            why: format!(
+                "`finish_allowance_mm` is {} — this planner has NO finishing pass, so the wall \
+                 would be cut {} mm {} and nothing would come back to finish it. NOTHING was \
+                 planned. Set the finish allowance to 0",
+                p.finish_allowance_mm,
+                p.finish_allowance_mm.abs(),
+                if p.finish_allowance_mm > 0.0 { "short of the line (part oversize, hole undersize)" } else { "INTO the part" }
+            ),
+        });
+    }
+    if profile && p.tabs.enabled && p.tabs.count == 0 && p.tabs.min_spacing_mm <= 0.0 {
+        return Some(Refusal {
+            what: op.name.clone(),
+            why: format!(
+                "`tabs.min_spacing_mm` is {} with `tabs.count` 0 (derive the count from the \
+                 spacing) — the derived tab count would be infinite. NOTHING was planned. Set a \
+                 positive spacing, or a tab count",
+                p.tabs.min_spacing_mm
+            ),
+        });
+    }
+    None
+}
+
 /// Refuse a profile whose tabs cover so much of the path that the outline is
 /// NEVER SEVERED — asserted on the moves that were actually produced.
 ///
@@ -764,6 +876,11 @@ pub fn auto_tabs(perimeter_mm: f64, spec: &TabSpec) -> Vec<TabAt> {
     } else {
         // One tab per min_spacing, never fewer than 2 — a single tab lets the
         // part pivot about it, which is worse than none.
+        // `impossible_setting_refusal` refuses a spacing <= 0 before this is
+        // reached; the guard keeps a direct caller from an infinite count.
+        if !(spec.min_spacing_mm > 0.0) {
+            return Vec::new();
+        }
         ((perimeter_mm / spec.min_spacing_mm).ceil() as usize).max(2)
     };
     (0..n)
@@ -777,8 +894,10 @@ pub fn auto_tabs(perimeter_mm: f64, spec: &TabSpec) -> Vec<TabAt> {
 /// Dogbone relief circles for the inside corners of a contour.
 ///
 /// A round tool cannot cut a square inside corner, so a square tenon will not
-/// seat. The relief is a bore of the tool's own radius, tangent to BOTH edges,
-/// placed on the corner bisector pointing INTO the material being removed.
+/// seat. The relief is a bore of the tool's own radius whose circle passes
+/// THROUGH the corner point, centred in the material being removed (corrected
+/// 2026-12-01: it used to be "tangent to both edges" on the far side of the
+/// corner, which never reached it).
 ///
 /// 🔴 `radius` is the TOOL radius, not a design parameter: a relief smaller
 /// than the tool cannot be cut, and one larger removes material the joint needs.
@@ -831,21 +950,25 @@ pub fn dogbone_centres(c: &Contour, tool_r: f64, style: DogboneStyle) -> Vec<(f6
         }
         nx /= l;
         ny /= l;
-        let d = match style {
-            // Corner: along the bisector, at r*sqrt(2) for a right angle so the
-            // bore is tangent to both faces.
-            DogboneStyle::Corner => tool_r * std::f64::consts::SQRT_2,
-            // T-bone: pushed along one edge instead, so the relief hides in the
-            // face rather than the corner. Distance is the same magnitude.
-            DogboneStyle::TBoneX | DogboneStyle::TBoneY => tool_r * std::f64::consts::SQRT_2,
+        // 🔴 FIXED 2026-12-01 (bug hunt P5). `n` points AWAY from the waste
+        // wedge the round tool cannot clear (out of a socket, into the part at
+        // a notch). The bore was centred at r*sqrt(2) ALONG `n`: outside the
+        // corner, its nearest point 0.41 r from it, so it never touched the
+        // corner and the tenon still did not seat. The bore has to sit in the
+        // WASTE (along -n) and pass THROUGH the corner point:
+        //   * Corner — centre r from the corner on the bisector, into the waste.
+        //   * T-bone — centre r from the corner along one edge (on the other
+        //     edge's line), so the relief pushes into that one face only.
+        let (wx, wy) = (-nx, -ny);
+        let (ox, oy) = match style {
+            DogboneStyle::Corner => (wx * tool_r, wy * tool_r),
+            // Relief extends along X: centre on the corner's X, moved in Y.
+            DogboneStyle::TBoneX => (0.0, if wy >= 0.0 { tool_r } else { -tool_r }),
+            // Relief extends along Y: centre on the corner's Y, moved in X.
+            DogboneStyle::TBoneY => (if wx >= 0.0 { tool_r } else { -tool_r }, 0.0),
             DogboneStyle::None => unreachable!(),
         };
-        let (ox, oy) = match style {
-            DogboneStyle::TBoneX => (if nx >= 0.0 { 1.0 } else { -1.0 }, 0.0),
-            DogboneStyle::TBoneY => (0.0, if ny >= 0.0 { 1.0 } else { -1.0 }),
-            _ => (nx, ny),
-        };
-        out.push((cur.x + ox * d, cur.y + oy * d));
+        out.push((cur.x + ox, cur.y + oy));
     }
     out
 }
@@ -1415,6 +1538,7 @@ pub fn plan_profile_with_edge_rule(
     // and not on the emitted program.
     if let Some(refusal) = nonfinite_setup_refusal(machine, stock)
         .or_else(|| nonfinite_params_refusal(op))
+        .or_else(|| impossible_setting_refusal(op, machine, true))
         .or_else(|| tabs_hold_nothing_refusal(op))
         .or_else(|| self_intersection_refusal(op))
     {
@@ -1751,7 +1875,20 @@ pub fn plan_profile_with_edge_rule(
     } else {
         c.offset(delta)
     };
-    if op.params.direction == Direction::Conventional {
+    // 🔴 THE SWAP FIXED 2026-12-01 (bug hunt P3). The normalised winding puts
+    // the material on the tool's LEFT, and with M3 (clockwise seen from above)
+    // the tooth at a left-hand contact moves WITH the travel, against the
+    // material's motion relative to the tool — that is CONVENTIONAL. So the
+    // normalised loop is conventional and CLIMB is its reversal. Until this fix
+    // the code reversed for Conventional, so every default (Climb) profile was
+    // cut conventional, contrary to the paragraph above. An OnLine cut has no
+    // material side; it keeps its old rule (reversed for Conventional) so an
+    // engraving's direction does not change with this fix.
+    let reversed = match op.params.side {
+        CutSide::OnLine => op.params.direction == Direction::Conventional,
+        _ => op.params.direction == Direction::Climb,
+    };
+    if reversed {
         for lp in &mut loops {
             lp.reverse();
         }
@@ -1909,6 +2046,17 @@ pub fn plan_profile_with_edge_rule(
             };
             let covers_the_path = spec.enabled && effective * spec.width_mm >= perim * 0.5;
             if covers_the_path && op.role == OpRole::Interior {
+                // The comment above promised a note; until 2026-12-01 none was
+                // written, so the setup read "tabbed" and the slug came loose.
+                let n = format!(
+                    "{}: tabs DROPPED on this interior cut — {} tab(s) of {:.1}mm would cover \
+                     half or more of its {:.1}mm path, so the hole is cut through and its slug \
+                     comes loose. Clear the slug before it can be thrown",
+                    op.name, effective, spec.width_mm, perim
+                );
+                if !res.notes.contains(&n) {
+                    res.notes.push(n);
+                }
                 Vec::new()
             } else {
                 auto_tabs(perim, &op.params.tabs)
@@ -2163,13 +2311,25 @@ pub fn plan_profile_with_edge_rule(
             // corners and proving the arc clears every wall. Until that exists,
             // the lead is SKIPPED and SAID, because a lead-in that silently
             // cuts the part is worse than no lead-in.
-            let lead_r = if op.params.side == CutSide::Inside { 0.0 } else { op.params.lead_mm };
-            if op.params.lead_mm > 1e-9 && op.params.side == CutSide::Inside {
-                res.notes.push(format!(
-                    "{}: the {:.1}mm lead was NOT applied — an inside cut has only the tool \
-                     radius of clearance, so the lead would cut into the wall",
-                    op.name, op.params.lead_mm
-                ));
+            // 🔴 AND FOR ON-LINE CUTS NOW TOO (bug hunt 2026-12-01, P4). An
+            // OnLine loop has no waste side: a pocket's clearing loops have the
+            // finished wall on one side and material still to clear on the
+            // other, and a 4 mm lead on the `pocket` job gouged 94 cells.
+            let lead_r = if op.params.side == CutSide::Outside { op.params.lead_mm } else { 0.0 };
+            if op.params.lead_mm > 1e-9 && op.params.side != CutSide::Outside {
+                let n = format!(
+                    "{}: the {:.1}mm lead was NOT applied — {}",
+                    op.name,
+                    op.params.lead_mm,
+                    if op.params.side == CutSide::Inside {
+                        "an inside cut has only the tool radius of clearance, so the lead would cut into the wall"
+                    } else {
+                        "an on-line cut has no waste side for the lead arc to run in"
+                    }
+                );
+                if !res.notes.contains(&n) {
+                    res.notes.push(n);
+                }
             }
             let lead = if lead_r > 1e-9 && lp.closed && segs.len() > 1 {
                 let p0 = start;
@@ -2196,7 +2356,11 @@ pub fn plan_profile_with_edge_rule(
                     // holes was tried first and drove the lead straight into the
                     // plate — the winding argument for it was simply wrong, and
                     // dumping the actual offset loop settled it in one run.)
-                    let n = (t.1, -t.0);
+                    // 🔴 THE HAND FOLLOWS THE TRAVERSAL (bug hunt 2026-12-01, P4).
+                    // The normalised loop has the waste on the RIGHT; a reversed
+                    // loop (see `reversed`) has it on the LEFT. A fixed right hand
+                    // drove the Conventional lead 3.58 mm into a round part.
+                    let n = if reversed { (-t.1, t.0) } else { (t.1, -t.0) };
                     let c = (p0.0 + n.0 * lead_r, p0.1 + n.1 * lead_r);
                     let a = (c.0 - t.0 * lead_r, c.1 - t.1 * lead_r);
                     // Sense of the quarter arc from `a` to `p0` about `c`.
@@ -2301,7 +2465,7 @@ pub fn plan_profile_with_edge_rule(
     let mut path = Toolpath { moves: mv, tool: op.tool.clone(), ..Default::default() };
     path.recompute_bounds();
     // The plan is not the program: read the MOVES back before handing them on.
-    if let Some(r) = nonfinite_refusal(&op.name, &path) {
+    if let Some(r) = nonfinite_refusal(&op.name, &path).or_else(|| rapid_through_work_refusal(&op.name, &path)) {
         res.refusals.push(r);
         res.path = Toolpath::default();
         return res;
@@ -2328,7 +2492,10 @@ pub fn plan_drill(op: &Operation, machine: &Machine, stock: &Stock) -> PlanResul
     let mut res = PlanResult::default();
     // Before anything reads a parameter. See `nonfinite_params_refusal` and
     // `nonfinite_setup_refusal`.
-    if let Some(refusal) = nonfinite_setup_refusal(machine, stock).or_else(|| nonfinite_params_refusal(op)) {
+    if let Some(refusal) = nonfinite_setup_refusal(machine, stock)
+        .or_else(|| nonfinite_params_refusal(op))
+        .or_else(|| impossible_setting_refusal(op, machine, false))
+    {
         res.refusals.push(refusal);
         return res;
     }
@@ -2384,7 +2551,7 @@ pub fn plan_drill(op: &Operation, machine: &Machine, stock: &Stock) -> PlanResul
 
     let mut path = Toolpath { moves: mv, tool: op.tool.clone(), ..Default::default() };
     path.recompute_bounds();
-    if let Some(r) = nonfinite_refusal(&op.name, &path) {
+    if let Some(r) = nonfinite_refusal(&op.name, &path).or_else(|| rapid_through_work_refusal(&op.name, &path)) {
         res.refusals.push(r);
         res.path = Toolpath::default();
         return res;
@@ -3654,15 +3821,17 @@ mod tests {
         socket.normalise_winding(false); // hole winding
         let relief = dogbone_centres(&socket, 3.0, DogboneStyle::Corner);
         assert_eq!(relief.len(), 4, "expected 4 corner reliefs, got {}", relief.len());
-        // 🔴 The relief bores OUTSIDE the nominal socket, into the surrounding
-        // material — that is what gives a square tenon somewhere to sit. An
-        // earlier version of this test asserted the opposite (inside the
-        // socket), which would have described a bore that relieves nothing.
-        let want_d = 3.0 * std::f64::consts::SQRT_2;
+        // 🔴 CORRECTED 2026-12-01 (bug hunt P5). This test asserted the bore
+        // centre OUTSIDE the socket at r*sqrt(2) from the corner, which put the
+        // bore's nearest point 0.41 r AWAY from the corner: it relieved nothing
+        // and the tenon still did not seat. The centre sits INSIDE the socket
+        // (the waste), exactly r from its corner, so the bore circle passes
+        // THROUGH the corner point the round tool otherwise leaves material at.
+        let want_d = 3.0;
         for (x, y) in &relief {
-            let outside = *x < 1e-9 || *x > 40.0 - 1e-9 || *y < 1e-9 || *y > 40.0 - 1e-9;
-            assert!(outside, "relief at ({x},{y}) sits inside the socket and relieves nothing");
-            // ...and at exactly the tool-diagonal distance from its corner.
+            let inside = *x > 1e-9 && *x < 40.0 - 1e-9 && *y > 1e-9 && *y < 40.0 - 1e-9;
+            assert!(inside, "relief centre at ({x},{y}) is outside the socket, in the part's material");
+            // ...and at exactly the tool radius from its corner.
             let d = [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)]
                 .iter()
                 .map(|(cx, cy): &(f64, f64)| ((x - cx).powi(2) + (y - cy).powi(2)).sqrt())
@@ -4619,4 +4788,306 @@ pub fn marking_ops(
         })
         .collect();
     (ops, unmappable)
+}
+
+// ===========================================================================
+//  RED regression tests — bug hunt 2026-12-01
+// ===========================================================================
+//
+// 🔴 Each test below FAILS on the code it was written against, on purpose: it
+// pins a defect found in the bug hunt of 2026-12-01 and goes green only when
+// that defect is fixed. Each is asserted on the EMITTED moves (or on a refusal),
+// never on the setting that was supposed to produce them.
+#[cfg(test)]
+mod bug_hunt_2026_12_01 {
+    use super::*;
+    use crate::geometry::{Contour, Vertex};
+
+    fn tool6() -> Tool {
+        Tool { name: "6mm 2F".into(), diameter_mm: 6.0, flutes: 2, chipload_mm: 0.1, ..Tool::default() }
+    }
+
+    fn op(name: &str, c: Contour, side: CutSide) -> Operation {
+        let (part, role) = test_part_and_role(name);
+        Operation {
+            name: name.into(),
+            part,
+            role,
+            contour: c,
+            tool: tool6(),
+            params: OperationParams { side, depth_total_mm: 18.0, ..OperationParams::default() },
+        }
+    }
+
+    /// Distance of a tool centre OUTSIDE an axis-aligned rectangle; 0 on or inside it.
+    fn outside_rect(p: (f64, f64), x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+        let dx = (x0 - p.0).max(0.0).max(p.0 - x1);
+        let dy = (y0 - p.1).max(0.0).max(p.1 - y1);
+        dx.hypot(dy)
+    }
+
+    fn cutting(m: &Move) -> bool {
+        matches!(m.kind, MoveKind::Feed | MoveKind::ArcCW | MoveKind::ArcCCW) && m.to.z < -1e-9
+    }
+
+    // Bug hunt 2026-12-01: the relief bore was centred r·√2 OUTSIDE the corner, so it never reached it.
+    #[test]
+    fn a_corner_relief_bore_reaches_the_corner_it_relieves_or_the_tenon_does_not_seat() {
+        let (x0, y0, w, h) = (100.0, 100.0, 40.0, 40.0);
+        let mut socket = Contour::rect(x0, y0, w, h);
+        socket.normalise_winding(false);
+        let mut o = op("socket", socket, CutSide::Inside);
+        o.params.dogbone = DogboneStyle::Corner;
+        let r = plan_profile(&o, &Machine::default(), &Stock::default());
+        let tool_r = o.tool.radius_mm();
+        let bores: Vec<(f64, f64)> = r
+            .path
+            .moves
+            .iter()
+            .filter(|m| m.kind == MoveKind::DrillCycle && m.text == "relief")
+            .map(|m| (m.to.x, m.to.y))
+            .collect();
+        assert_eq!(bores.len(), 4, "premise: a square socket emits four relief bores");
+        let corners = [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h)];
+        for (cx, cy) in bores {
+            let d = corners
+                .iter()
+                .map(|(kx, ky)| (cx - kx).hypot(cy - ky))
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                d <= tool_r + 1e-6,
+                "relief bore at ({cx:.3},{cy:.3}) is {d:.3} mm from its nearest socket corner with a \
+                 {tool_r:.3} mm cutter radius — the bore never touches the corner, so the corner \
+                 stays round and a square tenon will not seat"
+            );
+        }
+    }
+
+    // Bug hunt 2026-12-01: Climb on an outside profile emitted the CCW (conventional, for M3) traversal.
+    #[test]
+    fn a_climb_outside_profile_travels_clockwise_under_an_m3_spindle() {
+        // The rule this lane states itself (toolpath.rs "Traversal direction"
+        // block, post_grblhal.rs `spindle_reverse` block, rect_profile.rs
+        // "Climb direction on an outside profile is clockwise, which is G2"):
+        // with M3, climb keeps the material on the tool's RIGHT — round the
+        // OUTSIDE of a part that is clockwise.
+        let m = Machine::default();
+        assert!(!m.spindle_reverse, "premise: this post emits M3 only");
+        let mut o = op("p", Contour::rect(50.0, 50.0, 120.0, 80.0), CutSide::Outside);
+        o.params.direction = Direction::Climb;
+        o.params.entry = EntryMode::Plunge;
+        o.params.tabs.enabled = false;
+        let r = plan_profile(&o, &m, &Stock::default());
+        let deepest = r.path.moves.iter().filter(|m| cutting(m)).map(|m| m.to.z).fold(0.0, f64::min);
+        let pts: Vec<(f64, f64)> = r
+            .path
+            .moves
+            .iter()
+            .filter(|m| cutting(m) && (m.to.z - deepest).abs() < 1e-9)
+            .map(|m| (m.to.x, m.to.y))
+            .collect();
+        assert!(pts.len() >= 4, "premise: a lap at full depth exists ({} points)", pts.len());
+        let mut s = 0.0;
+        for i in 0..pts.len() {
+            let j = (i + 1) % pts.len();
+            s += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1;
+        }
+        let area = s * 0.5;
+        assert!(
+            area < 0.0,
+            "Direction::Climb on an outside profile emitted a COUNTER-clockwise lap (signed area \
+             {area:.1}) — with M3 that puts the material on the tool's LEFT, which is CONVENTIONAL"
+        );
+    }
+
+    // Bug hunt 2026-12-01: the lead arc is always right of travel, so a reversed (Conventional) loop leads INTO the part.
+    #[test]
+    fn a_lead_in_never_puts_the_cutter_into_the_part_in_either_direction() {
+        // ⚠ A ROUND part, not a rectangle, and that is the point: on a rectangle
+        // the offset loop starts at a corner arc, so the wrong-side lead happens
+        // to land in the exterior corner quadrant and gouges nothing (measured
+        // 2026-12-01: Conventional lead centre (51,50), approach (51,46) on a
+        // 50,50 120x80 part). Mid-curve there is no corner to hide behind.
+        let (cx, cy, rad) = (110.0, 90.0, 40.0);
+        let mut disc = Contour::default();
+        for i in 0..72 {
+            let a = std::f64::consts::TAU * f64::from(i) / 72.0;
+            disc.verts.push(Vertex::line(cx + rad * a.cos(), cy + rad * a.sin()));
+        }
+        disc.closed = true;
+        // The polygon's edges sit inside the circle by at most rad·(1−cos(π/72)).
+        let inscribed = rad * (std::f64::consts::PI / 72.0).cos();
+        let mut found = Vec::new();
+        // Climb first: the control. It shows the measurement can pass.
+        for dir in [Direction::Climb, Direction::Conventional] {
+            let mut o = op("p", disc.clone(), CutSide::Outside);
+            o.params.direction = dir;
+            o.params.lead_mm = 4.0;
+            o.params.entry = EntryMode::Plunge;
+            o.params.tabs.enabled = false;
+            let r = plan_profile(&o, &Machine::default(), &Stock::default());
+            assert!(r.refusals.is_empty(), "{dir:?}: premise — planned, not refused: {:?}", r.refusals);
+            let tool_r = o.tool.radius_mm();
+            let worst = r
+                .path
+                .moves
+                .iter()
+                .filter(|m| cutting(m))
+                .map(|m| ((m.to.x, m.to.y), (m.to.x - cx).hypot(m.to.y - cy)))
+                .fold(((0.0, 0.0), f64::INFINITY), |a, b| if b.1 < a.1 { b } else { a });
+            if worst.1 < inscribed + tool_r - 1e-6 {
+                found.push(format!(
+                    "{dir:?}: tool centre at ({:.3},{:.3}) is {:.3} mm from the centre of a {rad} mm \
+                     disc with a {tool_r:.3} mm cutter — {:.3} mm of cutter INSIDE the part",
+                    worst.0 .0,
+                    worst.0 .1,
+                    worst.1,
+                    inscribed + tool_r - worst.1
+                ));
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "a 4 mm lead drove the cutter into the finished part: {found:#?}"
+        );
+    }
+
+    // Bug hunt 2026-12-01: finish_allowance_mm leaves stock on the wall and no finishing pass ever removes it.
+    #[test]
+    fn a_finish_allowance_is_finished_to_size_or_refused_never_left_oversize() {
+        let (x0, y0, w, h) = (100.0, 100.0, 40.0, 40.0);
+        let mut o = op("p", Contour::rect(x0, y0, w, h), CutSide::Outside);
+        o.params.finish_allowance_mm = 0.5;
+        o.params.tabs.enabled = false;
+        o.params.entry = EntryMode::Plunge;
+        let r = plan_profile(&o, &Machine::default(), &Stock::default());
+        if !r.refusals.is_empty() {
+            return; // refusing a spring pass it cannot cut is an acceptable answer
+        }
+        let tool_r = o.tool.radius_mm();
+        let depth = o.params.depth_total_mm;
+        let at_floor: Vec<f64> = r
+            .path
+            .moves
+            .iter()
+            .filter(|m| cutting(m) && (m.to.z + depth).abs() < 1e-6)
+            .map(|m| outside_rect((m.to.x, m.to.y), x0, y0, x0 + w, y0 + h))
+            .collect();
+        assert!(!at_floor.is_empty(), "premise: the profile reached full depth");
+        let closest = at_floor.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(
+            (closest - tool_r).abs() < 1e-3,
+            "finish_allowance_mm 0.5: the closest full-depth tool centre is {closest:.3} mm from the \
+             outline against a {tool_r:.3} mm cutter radius, and nothing was refused — the part \
+             comes off the machine {:.3} mm oversize per side with no finishing pass",
+            closest - tool_r
+        );
+    }
+
+    // Bug hunt 2026-12-01: a negative finish_allowance_mm is accepted and cuts the part undersize.
+    #[test]
+    fn a_negative_finish_allowance_is_refused_rather_than_cut_into_the_part() {
+        let (x0, y0, w, h) = (100.0, 100.0, 40.0, 40.0);
+        let mut o = op("p", Contour::rect(x0, y0, w, h), CutSide::Outside);
+        o.params.finish_allowance_mm = -0.5;
+        o.params.tabs.enabled = false;
+        let r = plan_profile(&o, &Machine::default(), &Stock::default());
+        let closest = r
+            .path
+            .moves
+            .iter()
+            .filter(|m| cutting(m))
+            .map(|m| outside_rect((m.to.x, m.to.y), x0, y0, x0 + w, y0 + h))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            !r.refusals.is_empty(),
+            "finish_allowance_mm -0.5 was planned, not refused: the closest tool centre is \
+             {closest:.3} mm from the outline against a {:.3} mm cutter radius — the cutter \
+             goes INTO the finished part",
+            o.tool.radius_mm()
+        );
+    }
+
+    // Bug hunt 2026-12-01: tabs.min_spacing_mm 0 derives an infinite tab count and panics (capacity overflow).
+    #[test]
+    fn a_zero_tab_spacing_is_refused_by_name_and_does_not_crash_the_planner() {
+        let mut o = op("p", Contour::rect(50.0, 50.0, 120.0, 80.0), CutSide::Outside);
+        assert_eq!(o.role, OpRole::Releasing, "premise: the releasing profile keeps its tabs");
+        o.params.tabs = TabSpec { enabled: true, count: 0, min_spacing_mm: 0.0, ..TabSpec::default() };
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            plan_profile(&o, &Machine::default(), &Stock::default())
+        }));
+        let r = match out {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                panic!(
+                    "tabs.min_spacing_mm 0 PANICKED the planner ({msg}) — in the release profile \
+                     (panic = abort) that kills the host; it must be a named refusal"
+                );
+            }
+        };
+        assert!(
+            r.refusals.iter().any(|x| x.why.contains("min_spacing")),
+            "tabs.min_spacing_mm 0 was not refused by name: {:?}",
+            r.refusals
+        );
+    }
+
+    // Bug hunt 2026-12-01: an interior feature's tabs are dropped and the promised note is never written.
+    #[allow(non_snake_case)]
+    #[test]
+    fn a_hole_whose_tabs_were_dropped_SAYS_so() {
+        let mut hole = Contour::default();
+        for i in 0..64 {
+            let a = std::f64::consts::TAU * f64::from(i) / 64.0;
+            hole.verts.push(Vertex::line(60.0 + 8.0 * a.cos(), 60.0 + 8.0 * a.sin()));
+        }
+        hole.closed = true;
+        let mut inner = op("plate-hole1", hole, CutSide::Inside);
+        assert_eq!(inner.role, OpRole::Interior);
+        inner.params.tabs =
+            TabSpec { enabled: true, height_mm: 2.5, width_mm: 12.0, count: 4, min_spacing_mm: 150.0 };
+        let r = plan_operation(&inner, &Machine::default(), &Stock::default());
+        let depth = inner.params.depth_total_mm;
+        let at_tab = r
+            .path
+            .moves
+            .iter()
+            .filter(|m| cutting(m) && (m.to.z - (-depth + 2.5)).abs() < 1e-6)
+            .count();
+        assert_eq!(at_tab, 0, "premise: the tabs WERE dropped from the emitted program");
+        assert!(
+            // "tab" alone matched an unrelated note and went green on the
+            // unfixed code (measured 2026-12-01); the drop itself is named.
+            r.notes.iter().any(|n| n.contains("tabs DROPPED")),
+            "the enabled tabs were dropped from this hole and no note says so — the setup sheet \
+             reads 'tabbed' and the slug is cut loose. notes: {:?}",
+            r.notes
+        );
+    }
+
+    // Bug hunt 2026-12-01: depth_per_pass_mm <= 0 yields an empty depth schedule; the profile cuts nothing and is not refused.
+    #[test]
+    fn a_zero_or_negative_depth_per_pass_is_refused_not_planned_as_a_program_that_cuts_nothing() {
+        let mut planned = Vec::new();
+        for dpp in [0.0, -3.0] {
+            let mut o = op("p", Contour::rect(50.0, 50.0, 120.0, 80.0), CutSide::Outside);
+            o.params.depth_per_pass_mm = dpp;
+            let r = plan_profile(&o, &Machine::default(), &Stock::default());
+            let cuts = r.path.moves.iter().filter(|m| cutting(m)).count();
+            if r.refusals.is_empty() {
+                planned.push(format!("depth_per_pass_mm {dpp}: {cuts} cutting moves below Z0"));
+            }
+        }
+        assert!(
+            planned.is_empty(),
+            "planned, not refused, for an 18 mm through-profile — the part is never cut out and \
+             nothing says why: {planned:?}"
+        );
+    }
 }

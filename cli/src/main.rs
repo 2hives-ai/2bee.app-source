@@ -166,27 +166,43 @@ struct FlagSpec {
     value: &'static [&'static str],
     /// `--name` — present or absent, nothing follows.
     boolean: &'static [&'static str],
+    /// How many bare (non-flag) arguments the subcommand reads after its name.
+    /// One more is REFUSED, never dropped (bug hunt 2026-12-01, F3): `nest a.dxf
+    /// b.dxf` planned only `a.dxf`, and `fixture rect-profile deep` — meant as
+    /// `--plant deep` — ran the CLEAN program.
+    positional: usize,
 }
 
 /// The flags a subcommand reads, or `None` if this is not a subcommand.
 fn flags_for(cmd: &str) -> Option<FlagSpec> {
     Some(match cmd {
         "version" | "buildid" | "fixtures" | "jobs" | "plants" | "dialect-rules" | "nest-check"
-        | "drill-check" => FlagSpec { value: &[], boolean: &[] },
+        | "drill-check" => FlagSpec {
+            value: &[],
+            boolean: &[],
+            positional: match cmd {
+                "dialect-rules" | "drill-check" => 1,
+                "nest-check" => 3,
+                _ => 0,
+            },
+        },
         "job" => FlagSpec {
             value: &["--plant", "--config", "--sim-cell"],
             boolean: &["--no-probe"],
+            positional: 1,
         },
         "report" => {
-            FlagSpec { value: &["--plant", "--config", "--sim-cell"], boolean: &[] }
+            FlagSpec { value: &["--plant", "--config", "--sim-cell"], boolean: &[], positional: 1 }
         }
         "import" => FlagSpec {
             value: &["--format", "--z", "--config", "--sim-cell", "--plant"],
             boolean: &["--json"],
+            positional: 1,
         },
         "fixture" => FlagSpec {
             value: &["--plant", "--machine-x", "--machine-y", "--entry"],
             boolean: &["--probe", "--no-arcs", "--spoilboard-zero"],
+            positional: 1,
         },
         "recommend" => FlagSpec {
             value: &[
@@ -199,6 +215,7 @@ fn flags_for(cmd: &str) -> Option<FlagSpec> {
                 "--depth",
             ],
             boolean: &["--json", "--all-rejections", "--no-prefer-fewer-tools"],
+            positional: 1,
         },
         // `--tool` and `--plant` are BOTH listed and only ONE of them applies,
         // decided by whether the target is a file or a job name. Listing them
@@ -211,10 +228,11 @@ fn flags_for(cmd: &str) -> Option<FlagSpec> {
                 "--depth-per-pass", "--format",
             ],
             boolean: &["--json"],
+            positional: 1,
         },
         // `setup` reads `--config` (the same JobConfig the browser sends) and
         // nothing else: it answers a question and emits no G-code.
-        "setup" => FlagSpec { value: &["--config", "--sim-cell"], boolean: &[] },
+        "setup" => FlagSpec { value: &["--config", "--sim-cell"], boolean: &[], positional: 1 },
         "fit" => FlagSpec {
             value: &[
                 "--tool", "--tool-radius", "--machine-x", "--machine-y", "--collet",
@@ -222,6 +240,7 @@ fn flags_for(cmd: &str) -> Option<FlagSpec> {
                 "--travel-margin", "--format",
             ],
             boolean: &["--json"],
+            positional: 1,
         },
         "layout" => FlagSpec {
             value: &[
@@ -230,6 +249,7 @@ fn flags_for(cmd: &str) -> Option<FlagSpec> {
                 "--thickness", "--sheet-x", "--sheet-y", "--z", "--format",
             ],
             boolean: &["--json"],
+            positional: 0,
         },
         // 🔴 `nest` takes `--offset` and NOT `--at`; `layout` takes `--at` and
         // NOT `--offset`. Neither list carries the other's flag, so passing the
@@ -244,6 +264,7 @@ fn flags_for(cmd: &str) -> Option<FlagSpec> {
                 "--z", "--plant",
             ],
             boolean: &["--json"],
+            positional: 1,
         },
         _ => return None,
     })
@@ -257,13 +278,22 @@ fn flags_for(cmd: &str) -> Option<FlagSpec> {
 /// invocation, which costs more than the hole it closes.
 fn check_flags(spec: &FlagSpec, args: &[String]) -> Result<(), String> {
     let mut i = 1usize; // args[0] is the subcommand itself
+    let mut bare: Vec<&str> = Vec::new();
     while i < args.len() {
         let a = args[i].as_str();
         if !a.starts_with("--") {
+            bare.push(a);
             i += 1;
             continue;
         }
         if spec.value.contains(&a) {
+            // 🔴 A value flag LAST, with nothing after it, used to read as
+            // ABSENT (bug hunt 2026-12-01, F1): `fixture rect-profile --plant`
+            // ran the clean program and exited 0 — a negative control whose
+            // name fell off the end reads as a control that passed.
+            if i + 1 >= args.len() {
+                return Err(format!("`{}`: the flag {a} needs a value and none was given", args[0]));
+            }
             i += 2;
             continue;
         }
@@ -283,6 +313,17 @@ fn check_flags(spec: &FlagSpec, args: &[String]) -> Result<(), String> {
             } else {
                 format!("flags it does read: {}", known.join(" "))
             }
+        ));
+    }
+    if bare.len() > spec.positional {
+        return Err(format!(
+            "`{}` reads {} bare argument(s) and was given {}: {} — the extra one(s) were REFUSED \
+             rather than dropped. A dropped drawing is a part missing from the program; a dropped \
+             `deep` was meant as `--plant deep`",
+            args[0],
+            spec.positional,
+            bare.len(),
+            bare.iter().map(|b| format!("`{b}`")).collect::<Vec<_>>().join(" ")
         ));
     }
     Ok(())
@@ -2257,7 +2298,16 @@ fn run_recommend(args: &[String]) -> ExitCode {
      * turn the shank rule from a report into a check"). A DXF carries no Z, so
      * without it every feature is priced as a through cut at stock thickness —
      * stated AT the number now, not only in the footer. */
-    let declared_depth = flag_value(args, "--depth").and_then(|v| v.parse::<f64>().ok());
+    // 🔴 An unreadable or impossible depth used to read as ABSENT (bug hunt
+    // 2026-12-01, F2): `--depth 6mm` priced every feature as a through cut, and
+    // `nan` / `-6` were accepted as declarations.
+    let declared_depth = match num_flag(args, "--depth") {
+        Ok(Some(d)) if d <= 0.0 => {
+            return bad_invocation(format!("--depth {d} is not a feature depth: it must be positive"))
+        }
+        Ok(v) => v,
+        Err(e) => return bad_invocation(e),
+    };
     let features: Vec<Feature> = match declared_depth {
         Some(d) => drawing
             .parts
@@ -2779,6 +2829,16 @@ fn run_fit(args: &[String]) -> ExitCode {
         Ok(v) => v,
         Err(e) => return bad_invocation(e),
     };
+    // 🔴 Negative values SHRINK the extent checked against travel (bug hunt
+    // 2026-12-01, F8), so `fit` could report a part fits that runs off the axis.
+    if margin < 0.0 {
+        return bad_invocation(format!("--travel-margin {margin} is negative: a margin can only add clearance"));
+    }
+    if let Some(r) = explicit_radius {
+        if r < 0.0 {
+            return bad_invocation(format!("--tool-radius {r} is negative: a cutter radius cannot be"));
+        }
+    }
     let fmt = flag_value(args, "--format").unwrap_or_else(|| "auto".into());
 
     let spec = match tool_from(args) {
@@ -3038,6 +3098,9 @@ fn run_layout(args: &[String]) -> ExitCode {
         Err(e) => return bad_invocation(e),
     };
     let travel_margin = match num_flag_or(args, "--travel-margin", 0.0) {
+        Ok(v) if v < 0.0 => {
+            return bad_invocation(format!("--travel-margin {v} is negative: a margin can only add clearance"))
+        }
         Ok(v) => v,
         Err(e) => return bad_invocation(e),
     };
