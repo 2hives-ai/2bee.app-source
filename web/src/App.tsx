@@ -146,7 +146,6 @@ import {
   type JobConfig,
   type MaterialRow,
   type Report,
-  type SimCounts,
   type SpoilboardCfg,
   type ToolRow,
   type ToolVerdict,
@@ -3315,156 +3314,48 @@ export default function App() {
         setPlannedFrom(null);
         return;
       }
-      /* 🔴 MULTI-WORKPIECE PLANNING — TODO #64 Phase 2.
+      /* 🔴 ONE PROGRAM = ONE WORKPIECE: THE ACTIVE ONE (bug hunt 2026-12-01; founder chose "Active workpiece only").
        *
-       * When there are multiple workpieces with drawings, plan each one
-       * separately with its own stock config, then combine the G-code.
-       * Each workpiece gets a header comment identifying it. Tool changes
-       * between workpieces are left as-is — the operator handles M0 stops.
+       * Until 2026-12-01 parts on two or more workpieces were planned one workpiece at a time and the programs PASTED
+       * into one file (TODO #64 Phase 2, 9b913b1e1a): no tool-change stop between them (the core writes M0 only between
+       * tool groups INSIDE one program), an M30 in the middle, and the report took workpiece #1's `ok`, so a refused
+       * workpiece #2 sat behind a green gate. Workpiece #2 then cut with workpiece #1's last cutter. That is not
+       * decision #64's Option 1 (one program, one thickness, built in the core) and it is not safe.
        *
-       * When there's only one workpiece (the common case), the existing
-       * single-pass path runs unchanged. */
+       * So the program is the ACTIVE workpiece's, exactly the single-workpiece path, and the report says which other
+       * workpieces hold parts that are NOT in it. Switching workpiece plans and downloads that one. Each file is a
+       * normal program with its own zeroing. A combined program waits for decision #64 Option 1 in the core. */
       let r: Report;
-      const wpsWithDrawings = workpieces.filter((wp) => wp.drawings.length > 0);
-      if (workpieces.length > 1 && wpsWithDrawings.length > 1) {
-        // Multi-workpiece: plan each workpiece separately and combine.
-        const reports: Report[] = [];
-        for (let wi = 0; wi < workpieces.length; wi++) {
-          const wp = workpieces[wi];
-          if (!wp.drawings.length) continue;
-          const wpConfig: JobConfig = {
-            ...config,
-            stock: {
-              size_x_mm: wp.stockX,
-              size_y_mm: wp.stockY,
-              thickness_mm: thickness,
-              z_zero_at_top: zZeroTop,
-              origin_x_mm: wp.originX,
-              origin_y_mm: wp.originY,
-              rotation_deg: wp.rotation,
-            },
-          };
-          const wpReport = await planImportMany(
-            wp.drawings.map((d) => ({
-              id: `${wi}:${d.instance}`,
+      // Single workpiece: existing path unchanged.
+      // 🔴 Use the flat `drawings` state, not the workpiece's copy — the
+      // workpiece copy is only synced on switch/add/remove. `[]` is not
+      // nullish, so `??` would silently use the empty array instead of the
+      // flat state that holds the actual drawings.
+      r = drawings.length
+        ? await planImportMany(
+            drawings.map((d) => ({
+              id: d.instance,
               format: d.format,
               bytes: d.bytes ?? new TextEncoder().encode(d.text ?? ''),
-              z_section_mm: undefined,
+              z_section_mm: sel >= 0 && d === drawings[sel] ? sectionZ ?? undefined : undefined,
               offset_mm: d.offset,
               rotation_deg: d.rotation,
             })),
-            wpConfig,
+            config,
             simCell,
             SURFACE_CELL_MM,
             MESH_BUDGET_TRIS
-          );
-          reports.push(wpReport);
-        }
-        // Combine: use the first report as base, merge others into it.
-        if (reports.length === 0) {
-          r = await plan(job, plant, config, simCell, SURFACE_CELL_MM);
-        } else {
-          const base = reports[0];
-          const combinedGcode = reports
-            .map((rp, i) => `(Workpiece #${i + 1})\n${rp.gcode}`)
-            .join('\n');
-          const combinedRender = reports.flatMap((rp) => rp.render);
-          const combinedRefusals = reports.flatMap((rp) => rp.refusals);
-          const combinedNotes = reports.flatMap((rp) => rp.notes);
-          const combinedWarnings = reports.flatMap((rp) => rp.warnings);
-          // Merge simulation counts across all workpieces so the panel
-          // reflects gouges/uncut/spoilboard from every workpiece, not just #1.
-          const mergedUncutChecked = reports.some((rp) => rp.sim.uncut_checked === true);
-          const mergedSpoilboardChecked = reports.some(
-            (rp) => rp.sim.spoilboard_position_checked === true,
-          );
-          const mergedBoardDepth = (() => {
-            const rank: Record<string, number> = {
-              'through-board': 3,
-              'inside-board': 2,
-              'board-depth-unknown': 1,
-            };
-            let worst: string | null = null;
-            let worstRank = 0;
-            for (const rp of reports) {
-              const v = rp.sim.board_depth;
-              if (v && (rank[v] ?? 0) > worstRank) {
-                worst = v;
-                worstRank = rank[v] ?? 0;
-              }
-            }
-            return worst;
-          })();
-          const combinedSim: SimCounts = {
-            ...base.sim,
-            gouge: reports.reduce((s, rp) => s + rp.sim.gouge, 0),
-            uncut: reports.reduce((s, rp) => s + rp.sim.uncut, 0),
-            spoilboard: reports.reduce((s, rp) => s + rp.sim.spoilboard, 0),
-            first: base.sim.first ?? reports.find((rp) => rp.sim.first)?.sim.first ?? null,
-            uncut_checked: mergedUncutChecked,
-            uncut_cells_tested: reports.reduce(
-              (s, rp) => s + (rp.sim.uncut_cells_tested ?? 0),
-              0,
-            ),
-            // Only surface a pending reason when the merged status is actually pending.
-            uncut_pending_reason: mergedUncutChecked
-              ? null
-              : (reports.find((rp) => rp.sim.uncut_pending_reason)?.sim.uncut_pending_reason ?? null),
-            spoilboard_position_checked: mergedSpoilboardChecked,
-            spoilboard_pending_reason: mergedSpoilboardChecked
-              ? null
-              : (reports.find((rp) => rp.sim.spoilboard_pending_reason)?.sim.spoilboard_pending_reason ?? null),
-            past_spoilboard_edge: reports.reduce(
-              (s, rp) => s + (rp.sim.past_spoilboard_edge ?? 0),
-              0,
-            ),
-            // Worst-case board_depth: "through-board" > "inside-board" > "board-depth-unknown" > null.
-            board_depth: mergedBoardDepth,
-            through_board: reports.reduce(
-              (s, rp) => s + (rp.sim.through_board ?? 0),
-              0,
-            ),
-            board_depth_pending_reason: mergedBoardDepth === 'board-depth-unknown'
-              ? (reports.find((rp) => rp.sim.board_depth_pending_reason)?.sim.board_depth_pending_reason ?? null)
-              : null,
-          };
-          r = {
-            ...base,
-            gcode: combinedGcode,
-            render: combinedRender,
-            refusals: combinedRefusals,
-            notes: [...combinedNotes, `${reports.length} workpieces planned`],
-            warnings: combinedWarnings,
-            sim: combinedSim,
-            cutting_distance_mm: reports.reduce((s, rp) => s + rp.cutting_distance_mm, 0),
-            rapid_distance_mm: reports.reduce((s, rp) => s + rp.rapid_distance_mm, 0),
-            estimated_seconds: reports.reduce((s, rp) => s + rp.estimated_seconds, 0),
-            tool_changes: reports.reduce((s, rp) => s + rp.tool_changes, 0),
-            deepest_z_mm: Math.min(...reports.map((rp) => rp.deepest_z_mm)),
-          };
-        }
-      } else {
-        // Single workpiece: existing path unchanged.
-        // 🔴 Use the flat `drawings` state, not the workpiece's copy — the
-        // workpiece copy is only synced on switch/add/remove. `[]` is not
-        // nullish, so `??` would silently use the empty array instead of the
-        // flat state that holds the actual drawings.
-        r = drawings.length
-          ? await planImportMany(
-              drawings.map((d) => ({
-                id: d.instance,
-                format: d.format,
-                bytes: d.bytes ?? new TextEncoder().encode(d.text ?? ''),
-                z_section_mm: sel >= 0 && d === drawings[sel] ? sectionZ ?? undefined : undefined,
-                offset_mm: d.offset,
-                rotation_deg: d.rotation,
-              })),
-              config,
-              simCell,
-              SURFACE_CELL_MM,
-              MESH_BUDGET_TRIS
-            )
-          : await plan(job, plant, config, simCell, SURFACE_CELL_MM);
+          )
+        : await plan(job, plant, config, simCell, SURFACE_CELL_MM);
+      const elsewhere = workpieces
+        .map((wp, i) => ({ i, n: wp.drawings.length }))
+        .filter(({ i, n }) => i !== activeWorkpiece && n > 0);
+      if (elsewhere.length) {
+        const which = elsewhere.map(({ i, n }) => `#${i + 1} (${n} drawing${n === 1 ? '' : 's'})`).join(', ');
+        const line =
+          `This program is workpiece #${activeWorkpiece + 1} ONLY. Workpiece${elsewhere.length === 1 ? '' : 's'} ${which} ` +
+          `${elsewhere.length === 1 ? 'has' : 'have'} drawings that are NOT in it: switch to ${elsewhere.length === 1 ? 'it' : 'each'} to plan and download ${elsewhere.length === 1 ? 'its' : 'their'} own program.`;
+        r = { ...r, warnings: [line, ...r.warnings] };
       }
       // A newer re-plan started while this one was in the worker: its answer is
       // about inputs the operator has already replaced. Dropped, not applied.
