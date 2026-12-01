@@ -8,8 +8,10 @@
 // controller has no position worth showing; a real one is not connected).
 // Renders on change only, so a hidden tab costs nothing.
 
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { dragMode, noContextMenu, panTarget, type DragMode } from '../view3d/mouse';
+import { disposeGrid10, makeGrid10, snapOut } from '../view3d/grid10';
+import { GRID10_CORNER, Grid10Note } from '../view3d/Grid10Note';
 import * as THREE from 'three';
 import { CLAMP_MARGIN_MM } from '../make/autoPlan';
 import { toolAt, toolpathOf } from './toolpath';
@@ -57,6 +59,8 @@ export default function RunView3D({ lines, acked, stock, toolDiameter, clamps, l
   const host = useRef<HTMLDivElement>(null);
   const kit = useRef<Kit | null>(null);
   const tp = useMemo(() => toolpathOf(lines), [lines]);
+  /* False when no renderer could be made: then there is no grid, and no words about one. */
+  const [glOk, setGlOk] = useState(true);
 
   useEffect(() => {
     const el = host.current;
@@ -66,6 +70,7 @@ export default function RunView3D({ lines, acked, stock, toolDiameter, clamps, l
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     } catch {
       el.textContent = 'This browser has no WebGL, so the 3D view is not available. The steps below still work.';
+      setGlOk(false);
       return;
     }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -156,9 +161,20 @@ export default function RunView3D({ lines, acked, stock, toolDiameter, clamps, l
     if (!k) return;
     for (const c of [...k.world.children]) {
       k.world.remove(c);
+      if (c.name === 'grid10') disposeGrid10(c);
       (c as THREE.Mesh).geometry?.dispose?.();
     }
     const { x, y, t } = stock;
+    /* 10 mm squares under the workpiece (founder 2026-12-01, `view3d/grid10.ts`): on whole multiples of 10 mm of
+     * WORK X/Y, so a line runs through the work zero at the sheet's corner, with a margin round the sheet. */
+    const line = cssColor('--line', '#c8c8c8');
+    const grid = makeGrid10(
+      snapOut({ x0: 0, y0: 0, x1: x, y1: y }, Math.max(20, 0.1 * Math.max(x, y))),
+      line,
+      line.clone().lerp(cssColor('--panel', '#ffffff'), 0.6),
+    );
+    grid.position.set(0, 0, -t - 0.5);
+    k.world.add(grid);
     const wood = new THREE.Mesh(
       new THREE.BoxGeometry(x, y, t),
       new THREE.MeshStandardMaterial({ color: 0xd9b27c, transparent: true, opacity: 0.45, roughness: 0.9 }),
@@ -223,6 +239,7 @@ export default function RunView3D({ lines, acked, stock, toolDiameter, clamps, l
       <div ref={host} className="rs-canvas" />
       <p className="rs-view-label" data-testid="rs-view-label">{label}</p>
       {tp.stopped ? <p className="rs-view-note warn" data-testid="rs-path-stopped">{tp.stopped}</p> : null}
+      {glOk && <Grid10Note testid="rs-grid10-note" style={GRID10_CORNER} />}
     </div>
   );
 }

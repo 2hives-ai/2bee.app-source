@@ -13,6 +13,8 @@ import * as THREE from 'three';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { disposeTree, type Role } from './geometry';
 import { markWebglLost, onWebglLost, webglAvailable } from './webgl';
+import { disposeGrid10, makeGrid10, paintGrid10, snapOut } from '../view3d/grid10';
+import { Grid10Note } from '../view3d/Grid10Note';
 import './tool3d.css';
 
 interface View {
@@ -27,9 +29,11 @@ interface View {
   visible: boolean;
   lastInteract: number;
   dirty: boolean;
+  /** The 10 mm floor grid under the object (`view3d/grid10.ts`), recoloured on a theme change. */
+  grid: THREE.Group | null;
 }
 
-const TOKENS = ['--accent', '--muted', '--ink', '--line', '--warn'] as const;
+const TOKENS = ['--accent', '--muted', '--ink', '--line', '--warn', '--panel'] as const;
 type Token = (typeof TOKENS)[number];
 
 /** Resolve a CSS colour token to sRGB by painting it — works for any CSS colour syntax. */
@@ -127,7 +131,10 @@ class Shared {
     const refresh = () => {
       this.colours = readColours();
       this.applyColours();
-      for (const v of this.views) v.dirty = true;
+      for (const v of this.views) {
+        this.paintGrid(v);
+        v.dirty = true;
+      }
       this.kick();
     };
     this.themeObs = new MutationObserver(refresh);
@@ -174,6 +181,13 @@ class Shared {
 
   applyColours(): void {
     for (const [k, m] of this.materials) this.applyColour(k, m);
+  }
+
+  /** 100 mm lines in `--line`; 10 mm lines fainter, pulled toward `--panel`. */
+  paintGrid(v: View): void {
+    if (!this.colours || !v.grid) return;
+    const line = this.colours['--line'];
+    paintGrid10(v.grid, line, line.clone().lerp(this.colours['--panel'], 0.6));
   }
 
   dress(root: THREE.Object3D): void {
@@ -314,7 +328,20 @@ export function Scene3D({ build, buildKey, label, fallback, elevation = 0.35, cl
     scene.add(rim);
     scene.add(obj);
 
-    const sphere = new THREE.Box3().setFromObject(obj).getBoundingSphere(new THREE.Sphere());
+    const bounds = new THREE.Box3().setFromObject(obj);
+    const sphere = bounds.getBoundingSphere(new THREE.Sphere());
+    /* 10 mm squares on the floor under the object (founder 2026-12-01: "In all 3d canvas show 10mm"), on whole
+     * multiples of 10 mm of the model's X and Z. This scene is Y-up and the grid is built in XY, so it is turned
+     * -90 degrees about X, which maps the grid's y to -z: hence the rect's y is the negated Z range. Added to the
+     * scene, not to `obj`, so the framing above is the object's alone. */
+    let grid: THREE.Group | null = null;
+    if (!bounds.isEmpty()) {
+      const m = Math.max(10, 0.25 * Math.max(bounds.max.x - bounds.min.x, bounds.max.z - bounds.min.z));
+      grid = makeGrid10(snapOut({ x0: bounds.min.x, x1: bounds.max.x, y0: -bounds.max.z, y1: -bounds.min.z }, m), 0x808080, 0x808080);
+      grid.rotation.x = -Math.PI / 2;
+      grid.position.y = bounds.min.y - 0.02;
+      scene.add(grid);
+    }
     const fov = 30;
     const camera = new THREE.PerspectiveCamera(fov, 1, 0.1, 10_000);
     const dist = (Math.max(sphere.radius, 1) / Math.sin(((fov / 2) * Math.PI) / 180)) * 1.02;
@@ -333,7 +360,9 @@ export function Scene3D({ build, buildKey, label, fallback, elevation = 0.35, cl
       visible: false,
       lastInteract: 0,
       dirty: true,
+      grid,
     };
+    shared.paintGrid(v);
 
     const io = new IntersectionObserver((es) => {
       for (const e of es) v.visible = e.isIntersecting;
@@ -382,6 +411,7 @@ export function Scene3D({ build, buildKey, label, fallback, elevation = 0.35, cl
       canvas.removeEventListener('pointercancel', up);
       shared.remove(v);
       disposeTree(obj);
+      disposeGrid10(grid);
     };
   }, [buildKey, lost, elevation]);
 
@@ -389,6 +419,7 @@ export function Scene3D({ build, buildKey, label, fallback, elevation = 0.35, cl
   return (
     <div className={className ? `t3d ${className}` : 't3d'} data-testid={testid} data-t3d="3d" {...data}>
       <canvas ref={ref} className="t3d-canvas" role="img" aria-label={label} title={label} />
+      <Grid10Note testid="t3d-grid10-note" style={{ position: 'absolute', top: 4, right: 4 }} />
       {children}
     </div>
   );

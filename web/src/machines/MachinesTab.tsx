@@ -11,6 +11,8 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { dragMode, noContextMenu, panTarget, type DragMode } from '../view3d/mouse';
+import { makeGrid10 } from '../view3d/grid10';
+import { GRID10_CORNER, Grid10Note } from '../view3d/Grid10Note';
 import * as THREE from 'three';
 import {
   AskSettings,
@@ -58,6 +60,8 @@ function cssColor(name: string, fallback: string): THREE.Color {
 /** The travel envelope: machine table, wire box to Travel Z, safe-Z plane, axes. */
 export function MachineView({ fields, active, legend }: { fields: MachineFields; active: boolean; legend?: string }) {
   const host = useRef<HTMLDivElement>(null);
+  /* False when no renderer could be made: then there is no grid, and no words about one. */
+  const [glOk, setGlOk] = useState(true);
   const kit = useRef<{ renderer?: THREE.WebGLRenderer; scene?: THREE.Scene; camera?: THREE.PerspectiveCamera; group?: THREE.Group; draw?: () => void; frame?: (r: number) => void; active?: boolean }>({});
 
   useEffect(() => {
@@ -68,6 +72,7 @@ export function MachineView({ fields, active, legend }: { fields: MachineFields;
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     } catch {
       el.textContent = 'This browser has no WebGL, so the 3D view is not available.';
+      setGlOk(false);
       return;
     }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -178,6 +183,13 @@ export function MachineView({ fields, active, legend }: { fields: MachineFields;
     );
     table.position.set(x / 2, y / 2, -6);
     g.add(table);
+    /* 10 mm squares on the table top (founder 2026-12-01, `view3d/grid10.ts`), on whole multiples of 10 mm of
+     * machine X/Y and stopping at the travel. Lifted off the top face by an amount that grows with the machine, so
+     * the depth buffer can tell the lines from the face at the distance the view sits. The group's traverse below
+     * disposes it with everything else. */
+    const grid = makeGrid10({ x0: 0, y0: 0, x1: x, y1: y }, cssColor('--color-border', '#b9b2a6'), cssColor('--color-border-subtle', '#d8d2c6'));
+    grid.position.set(0, 0, Math.max(0.5, Math.max(x, y) / 800));
+    g.add(grid);
     const env = new THREE.LineSegments(
       new THREE.EdgesGeometry(new THREE.BoxGeometry(x, y, z)),
       new THREE.LineBasicMaterial({ color: accent }),
@@ -208,6 +220,7 @@ export function MachineView({ fields, active, legend }: { fields: MachineFields;
       <div className="machine-view-legend">
         {legend ?? `Travel ${fields.travelX} × ${fields.travelY} × ${fields.travelZ} mm · safe Z ${fields.safeZ} mm (grey plane)`}
       </div>
+      {glOk && <Grid10Note testid="machine-grid10-note" style={GRID10_CORNER} />}
     </div>
   );
 }

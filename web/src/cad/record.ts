@@ -232,6 +232,12 @@ export interface SavedCadDrawing {
   format: 'stl';
   name: string;
   cad: CadPayload;
+  /**
+   * The version number of this record under its name (founder 2026-12-01). Set by `store.ts::saveCadModel`;
+   * absent on records saved before versions existed, which read as version 1. Not covered by any checksum: it is
+   * a label on the record, not part of the model.
+   */
+  rev?: number;
 }
 
 // ---------------------------------------------------------------------------

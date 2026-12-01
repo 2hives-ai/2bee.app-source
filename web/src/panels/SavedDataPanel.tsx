@@ -91,7 +91,8 @@ export function SavedDataPanel({ savedMachines, savedWorkpieces, savedDrawings }
                 savedDrawings.refresh();
                 setStoreNote(
                   `imported: ${r.added} new` +
-                    (r.replaced.length ? `, replaced ${r.replaced.join(', ')}` : '')
+                    (r.replaced.length ? `, replaced ${r.replaced.join(', ')} (a replaced drawing is kept as an earlier version)` : '') +
+                    (r.notTaken.length ? `; NOT taken: ${r.notTaken.join(', ')}` : '')
                 );
               } catch (err) {
                 setStoreNote(String(err instanceof Error ? err.message : err));

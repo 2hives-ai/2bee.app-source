@@ -56,7 +56,7 @@ import tls from 'node:tls';
 import net from 'node:net';
 import { deflateRawSync, crc32, gunzipSync } from 'node:zlib';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, rmSync, mkdirSync, renameSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import { join } from 'node:path';
@@ -1333,22 +1333,154 @@ export function stageFromReport(p) {
 }
 
 /* HMS: Bambu's message table for the X2D (serial prefix 20P), hms_en_20P.json.gz beside this
- * file, built from Bambu Studio resources/hms/hms_en_20P.json. Key = attr (8 hex) + code (8 hex),
- * as DevHMS.cpp get_long_error_code. A code the table does not describe is shown as a code. */
+ * file, built by build-hms-table.mjs from Bambu Studio resources/hms/hms_en_20P.json (AGPL-3.0) ONLY.
+ * Key = attr (8 hex) + code (8 hex), as DevHMS.cpp get_long_error_code. A code the table does not
+ * describe gets `text: null` and a labelled `hint` (hmsHint).
+ *
+ * 🔴 THE NEWER ONLINE TABLE IS RUN-TIME ONLY (legal ruling 2026-12-01, handover/2bee_app/_done/
+ * 2026-12-01-14-20-05-legal-hms-online-texts-ruling-studio-only-in-git.md). Bambu's online texts carry no
+ * licence, so they never go into git, the web bundle or a release. The bridge fetches them as Bambu Studio
+ * does (loadOnlineHms), caches them OUTSIDE the repository (~/.cache/2bee-printer-bridge), overlays every
+ * non-empty text in memory, and serves them only to our own page. A failed fetch falls back to the cache,
+ * then to the committed Studio table. */
 let hmsTable;
-function hmsTexts() {
+let hmsOnline = null;
+let hmsMerged;
+function hmsStudio() {
   if (hmsTable === undefined) {
     try { hmsTable = JSON.parse(gunzipSync(readFileSync(new URL('./hms_en_20P.json.gz', import.meta.url))).toString('utf8')); } catch { hmsTable = null; }
   }
   return hmsTable;
 }
+function hmsTexts() {
+  if (hmsMerged === undefined) {
+    const base = hmsStudio();
+    hmsMerged = hmsOnline && base
+      ? { hms: { ...base.hms, ...hmsOnline.hms }, error: { ...base.error, ...hmsOnline.error } }
+      : base;
+  }
+  return hmsMerged;
+}
+
+export const HMS_ONLINE_URL = 'https://e.bambulab.com/query.php?lang=en&v=0&d=20P';
+
+/** `{ hms, error, ver }` from Bambu's online answer: upper-case keys, EMPTY TEXTS DROPPED (an empty text never
+ *  hides the Studio one). Throws when either list is missing or empty. */
+export function onlineHmsTexts(doc) {
+  const take = (kind) => {
+    const list = doc?.data?.[kind]?.en;
+    if (!Array.isArray(list)) throw new Error(`no data.${kind}.en list`);
+    const out = {};
+    for (const e of list) {
+      const k = String(e?.ecode ?? '').toUpperCase();
+      const t = typeof e?.intro === 'string' ? e.intro.trim() : '';
+      if (/^[0-9A-F]+$/.test(k) && t) out[k] = t;
+    }
+    if (!Object.keys(out).length) throw new Error(`data.${kind}.en has no texts`);
+    return out;
+  };
+  return { hms: take('device_hms'), error: take('device_error'), ver: Number(doc?.ver) || null };
+}
+
+/** Overlay (or, with `null`, drop) the online texts. Exported for the tests. */
+export function setOnlineHms(texts) {
+  hmsOnline = texts;
+  hmsMerged = undefined;
+}
+
+/**
+ * Fetch the online table, cache it outside the repository, overlay it. On a failed fetch the cache is used, and
+ * without one the Studio table stands. Returns one line saying which table answers; never throws.
+ */
+export async function loadOnlineHms({ fetchImpl = fetch, cacheDir = join(process.env.XDG_CACHE_HOME || join(os.homedir(), '.cache'), '2bee-printer-bridge'), timeoutMs = 20_000 } = {}) {
+  const cache = join(cacheDir, 'hms_en_20P.online.json');
+  const studio = `Studio table ${hmsStudio()?.ver ?? '(unreadable)'}`;
+  try {
+    const r = await fetchImpl(HMS_ONLINE_URL, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!r.ok) throw new Error(`answered ${r.status}`);
+    const raw = await r.text();
+    const texts = onlineHmsTexts(JSON.parse(raw));
+    try {
+      mkdirSync(cacheDir, { recursive: true });
+      writeFileSync(cache + '.tmp', raw);
+      renameSync(cache + '.tmp', cache);
+    } catch { /* an unwritable cache costs the next start a fallback, not this one its texts */ }
+    setOnlineHms(texts);
+    return `HMS texts: ${studio} + Bambu's online table ${texts.ver} (fetched, cached in ${cacheDir})`;
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
+    try {
+      const texts = onlineHmsTexts(JSON.parse(readFileSync(cache, 'utf8')));
+      setOnlineHms(texts);
+      return `HMS texts: ${studio} + Bambu's online table ${texts.ver} from the cache (fetch failed: ${why})`;
+    } catch {
+      setOnlineHms(null);
+      return `HMS texts: ${studio} only (online fetch failed: ${why}; no cache)`;
+    }
+  }
+}
 const HMS_LEVELS = { 1: 'fatal', 2: 'serious', 3: 'common', 4: 'info' };
 const hex = (n, w) => (Number(n) >>> 0).toString(16).toUpperCase().padStart(w, '0');
+/* The first 4 hex digits of a code name the part of the printer that raised it. Written from the table's own
+ * entries (the AMS letter and AMS-HT letter are in every text of those modules), not from Bambu documentation:
+ * Bambu publishes no list of modules. Used only when the table has no text for the code. */
+const HMS_MODULES = {
+  '0300': 'motion, heating and sensors',
+  '0500': 'printer system (cameras, network, storage, add-on modules)',
+  '07FE': 'left extruder filament',
+  '07FF': 'right (Aux) extruder filament',
+  '0C00': 'cameras and AI print checks',
+  '18FE': 'left extruder filament',
+  '18FF': 'right (Aux) extruder filament',
+};
+const LETTERS = 'ABCDEFGH';
+function hmsModule(m) {
+  if (HMS_MODULES[m]) return HMS_MODULES[m];
+  const n = parseInt(m.slice(2), 16);
+  if (m.startsWith('050') && n >= 1 && n <= 7) return `AMS ${LETTERS[n]} link to the printer`;
+  if (m.startsWith('058') && n >= 0x80 && n <= 0x87) return `AMS-HT ${LETTERS[n - 0x80]} link to the printer`;
+  if (m.startsWith('070') && n <= 7) return `AMS ${LETTERS[n]}`;
+  if (m.startsWith('180') && n <= 7) return `AMS-HT ${LETTERS[n]}`;
+  if (m.startsWith('188') && n >= 0x80 && n <= 0x87) return `AMS-HT ${LETTERS[n - 0x80]} RFID reader`;
+  return null;
+}
+const firstSentence = (t) => (String(t).match(/^.*?[.;](?=\s|$)/)?.[0] ?? String(t)).trim();
+
+/**
+ * What can honestly be said about a code the table has NO text for (founder 2026-12-01: "do the HMS code fallback
+ * too", after two of three live codes showed only "no description"). `null` when nothing can be said. In order:
+ *   1. the SAME code at another level (the third group is the level, so `0500-0200-0003-000A` common and
+ *      `0500-0200-0002-000A` serious are one event reported at two levels): Bambu's text for that one, labelled;
+ *   2. the other codes in the same group (first two groups): what they are about, labelled as neighbours;
+ *   3. the module (first group) by name.
+ * `text` stays null in every case: none of these is Bambu's description of THIS code.
+ */
+export function hmsHint(key) {
+  const t = hmsTexts()?.hms;
+  const code = key.match(/.{4}/g).join('-');
+  if (t) {
+    for (const lv of ['0001', '0002', '0003', '0004']) {
+      const other = key.slice(0, 8) + lv + key.slice(12);
+      if (other !== key && t[other]) {
+        return { from: 'other-level', text: `Not in Bambu's table at this level. Bambu gives this code at the ${HMS_LEVELS[Number(lv)] ?? lv} level (${other.match(/.{4}/g).join('-')}) as: ${t[other]}` };
+      }
+    }
+    const group = Object.keys(t).filter((k) => k.startsWith(key.slice(0, 8)) && t[k]).sort();
+    if (group.length) {
+      const say = firstSentence(t[group[0]]).replace(/[.;]$/, '');
+      return { from: 'group', text: `Not in Bambu's table. ${group.length === 1 ? 'The one other code' : `The ${group.length} other codes`} in group ${code.slice(0, 9)} say things like: “${say}”.` };
+    }
+  }
+  const m = hmsModule(key.slice(0, 4));
+  return m ? { from: 'module', text: `Not in Bambu's table. It comes from the ${m} (module ${key.slice(0, 4)}).` } : null;
+}
+
 export function hmsFromReport(p) {
   if (!Array.isArray(p.hms)) return [];
   return p.hms.filter((h) => Number.isFinite(Number(h?.attr)) && Number.isFinite(Number(h?.code))).map((h) => {
     const key = hex(h.attr, 8) + hex(h.code, 8);
-    return { code: key.match(/.{4}/g).join('-'), level: HMS_LEVELS[Number(h.code) >>> 16] ?? 'unknown', text: hmsTexts()?.hms?.[key] || null };
+    const text = hmsTexts()?.hms?.[key] || null;
+    return { code: key.match(/.{4}/g).join('-'), level: HMS_LEVELS[Number(h.code) >>> 16] ?? 'unknown', text, hint: text ? null : hmsHint(key) };
   });
 }
 
@@ -1899,6 +2031,12 @@ function main() {
     p(`  Printer certificate: ${o.certSha256 ? 'pinned by --printer-cert-sha256' : `self-signed accepted for ${o.printer} only (no pin)`}`);
     p(`Allowed origins: ${o.origins.join(', ')}`);
     p(`Timeout ${o.timeoutS} s · body cap ${o.maxBody} bytes · one upload at a time`);
+    /* The newer HMS texts, run-time only (legal 2026-12-01; see hmsTexts). Once a day, as Studio checks. */
+    if (process.env.PRINTER_BRIDGE_NO_ONLINE_HMS !== '1') {
+      const refresh = () => loadOnlineHms().then(p);
+      void refresh();
+      setInterval(refresh, 24 * 3600 * 1000).unref();
+    } else p('HMS texts: Studio table only (PRINTER_BRIDGE_NO_ONLINE_HMS=1)');
   });
   const stop = () => { server.stopCamera(); server.close(() => process.exit(0)); };
   process.on('SIGINT', stop);

@@ -40,17 +40,24 @@ class FakeDomException extends Error {
 }
 
 class FakeRequest {
-  constructor() {
+  /** `tx`: the transaction this request runs in (none for an open request). */
+  constructor(tx = null) {
     this.result = undefined;
     this.error = null;
     this.onsuccess = null;
     this.onerror = null;
     this.onupgradeneeded = null;
     this.onblocked = null;
+    this.tx = tx;
+    tx?._begin();
   }
   _succeed(result) {
     this.result = result;
-    queueMicrotask(() => this.onsuccess?.());
+    queueMicrotask(() => {
+      if (this.tx?.aborted) return; // an aborted transaction fires no further success
+      this.onsuccess?.();
+      this.tx?._end();
+    });
   }
   _fail(error) {
     this.error = error;
@@ -58,14 +65,81 @@ class FakeRequest {
   }
 }
 
+/**
+ * 🔴 A TRANSACTION WITH A LIFECYCLE, added 2026-12-01 (bug hunt on the drawing versions: "the fake has no abort or
+ * rollback, so 'nothing moved on failure' is untested"). The real rules this models:
+ *   · it COMPLETES once no request is pending at the end of a microtask turn: a request issued from a success
+ *     callback keeps it alive, an `await` on anything else lets it finish;
+ *   · a request on a finished transaction throws TransactionInactiveError;
+ *   · `abort()` ROLLS BACK every store it covers and fires `onabort`, never `oncomplete`.
+ * What it does not model: other transactions are not isolated from writes in flight (they see them at once).
+ */
+class FakeTransaction {
+  constructor(db, names) {
+    this.db = db;
+    this.names = names;
+    this.pending = 0;
+    this.done = false;
+    this.aborted = false;
+    this.error = null;
+    this.oncomplete = null;
+    this.onerror = null;
+    this.onabort = null;
+    this.snapshot = new Map(
+      names.filter((n) => db.stores.has(n)).map((n) => [n, new Map([...db.stores.get(n)].map(([k, v]) => [k, structuredClone(v)]))])
+    );
+    this._check();
+  }
+  objectStore(n) {
+    const data = this.db.stores.get(n);
+    if (!data || !this.names.includes(n)) {
+      // The real failure mode a version bump exists to prevent — see the
+      // DB_VERSION comment in store.ts. Reproduced so a test can watch it.
+      throw new Error(`NotFoundError: no object store named "${n}"`);
+    }
+    return new FakeObjectStore(n, data, this.db.keyPaths.get(n), this);
+  }
+  _active() {
+    if (this.done) throw new FakeDomException('TransactionInactiveError', 'the transaction has finished');
+  }
+  _begin() {
+    this._active();
+    this.pending++;
+  }
+  _end() {
+    this.pending--;
+    this._check();
+  }
+  _check() {
+    queueMicrotask(() => {
+      if (this.done || this.pending !== 0) return;
+      this.done = true;
+      this.oncomplete?.();
+    });
+  }
+  abort() {
+    if (this.done) throw new FakeDomException('InvalidStateError', 'the transaction has finished');
+    this.done = true;
+    this.aborted = true;
+    for (const [n, snap] of this.snapshot) {
+      const live = this.db.stores.get(n);
+      live.clear();
+      for (const [k, v] of snap) live.set(k, v);
+    }
+    this.error = new FakeDomException('AbortError', 'the transaction was aborted');
+    queueMicrotask(() => this.onabort?.());
+  }
+}
+
 class FakeObjectStore {
-  constructor(name, data, keyPath) {
+  constructor(name, data, keyPath, tx = null) {
     this.name = name;
     this.data = data;
     this.keyPath = keyPath;
+    this.tx = tx;
   }
   put(value) {
-    const req = new FakeRequest();
+    const req = new FakeRequest(this.tx);
     const key = value[this.keyPath];
     // The real algorithm. See the header: a by-reference fake proves nothing.
     this.data.set(key, structuredClone(value));
@@ -73,18 +147,18 @@ class FakeObjectStore {
     return req;
   }
   get(key) {
-    const req = new FakeRequest();
+    const req = new FakeRequest(this.tx);
     const hit = this.data.get(key);
     req._succeed(hit === undefined ? undefined : structuredClone(hit));
     return req;
   }
   getAll() {
-    const req = new FakeRequest();
+    const req = new FakeRequest(this.tx);
     req._succeed([...this.data.values()].map((v) => structuredClone(v)));
     return req;
   }
   delete(key) {
-    const req = new FakeRequest();
+    const req = new FakeRequest(this.tx);
     this.data.delete(key);
     req._succeed(undefined);
     return req;
@@ -110,19 +184,9 @@ class FakeDatabase {
     this.keyPaths.set(name, opts.keyPath);
     return new FakeObjectStore(name, this.stores.get(name), opts.keyPath);
   }
-  transaction(name) {
+  transaction(names) {
     if (this.closed) throw new Error('InvalidStateError: the database connection is closing');
-    return {
-      objectStore: (n) => {
-        const data = this.stores.get(n);
-        if (!data) {
-          // The real failure mode a version bump exists to prevent — see the
-          // DB_VERSION comment in store.ts. Reproduced so a test can watch it.
-          throw new Error(`NotFoundError: no object store named "${n}"`);
-        }
-        return new FakeObjectStore(n, data, this.keyPaths.get(n));
-      },
-    };
+    return new FakeTransaction(this, Array.isArray(names) ? names : [names]);
   }
   close() {
     this.closed = true;

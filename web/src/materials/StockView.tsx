@@ -8,9 +8,20 @@
  * The spool is the one shape not to scale (a spool's dimensions are not a
  * recorded fact), and its legend says so.
  */
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { dragMode, noContextMenu, panTarget, type DragMode } from '../view3d/mouse';
+import { disposeGrid10, makeGrid10, snapOut } from '../view3d/grid10';
+import { GRID10_CORNER, Grid10Note } from '../view3d/Grid10Note';
+
+function cssColor(name: string, fallback: string): THREE.Color {
+  try {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return new THREE.Color(v || fallback);
+  } catch {
+    return new THREE.Color(fallback);
+  }
+}
 
 export type StockShape =
   | { kind: 'box'; x: number; y: number; z: number; color: string; opacity?: number; metal?: boolean }
@@ -28,7 +39,9 @@ export const MATERIAL_COLOURS: Record<string, { color: string; opacity?: number;
 
 export function StockView({ shape, active, legend }: { shape: StockShape; active: boolean; legend: string }) {
   const host = useRef<HTMLDivElement>(null);
-  const kit = useRef<{ scene?: THREE.Scene; group?: THREE.Group; draw?: () => void; frame?: (r: number, t: THREE.Vector3) => void; active?: boolean }>({});
+  /* False when no renderer could be made: then there is no grid, and no words about one. */
+  const [glOk, setGlOk] = useState(true);
+  const kit = useRef<{ scene?: THREE.Scene; group?: THREE.Group; grid?: THREE.Group; draw?: () => void; frame?: (r: number, t: THREE.Vector3) => void; active?: boolean }>({});
 
   useEffect(() => {
     const el = host.current;
@@ -38,6 +51,7 @@ export function StockView({ shape, active, legend }: { shape: StockShape; active
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     } catch {
       el.textContent = 'This browser has no WebGL, so the 3D view is not available.';
+      setGlOk(false);
       return;
     }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -137,9 +151,16 @@ export function StockView({ shape, active, legend }: { shape: StockShape; active
         (m.material as THREE.Material | undefined)?.dispose?.();
       });
     }
+    if (kit.current.grid) {
+      scene.remove(kit.current.grid);
+      disposeGrid10(kit.current.grid);
+      kit.current.grid = undefined;
+    }
     const g = new THREE.Group();
     let r = 100;
     const t = new THREE.Vector3();
+    /* The footprint on z = 0 the 10 mm floor grid is drawn round (founder 2026-12-01, `view3d/grid10.ts`). */
+    let foot = { x0: -100, y0: -100, x1: 100, y1: 100 };
     if (shape.kind === 'box') {
       const { x, y, z } = shape;
       const mat = new THREE.MeshStandardMaterial({
@@ -157,6 +178,7 @@ export function StockView({ shape, active, legend }: { shape: StockShape; active
       g.add(edges);
       t.set(x / 2, y / 2, z / 2);
       r = Math.max(x, y, z) * 1.8;
+      foot = { x0: 0, y0: 0, x1: x, y1: y };
     } else {
       /* A nominal 1 kg spool (≈200 mm flange, 70 mm wide), NOT to scale with any record. */
       const col = new THREE.Color(shape.color);
@@ -175,6 +197,18 @@ export function StockView({ shape, active, legend }: { shape: StockShape; active
     }
     scene.add(g);
     kit.current.group = g;
+    /* Under the object, on whole multiples of 10 mm, with a margin. For the spool it is a true 10 mm grid under a
+     * nominal spool; the legend already says the spool is not to scale. */
+    const line = cssColor('--line', '#c8c8c8');
+    const grid = makeGrid10(
+      snapOut(foot, Math.max(10, 0.15 * Math.max(foot.x1 - foot.x0, foot.y1 - foot.y0))),
+      line,
+      line.clone().lerp(cssColor('--panel', '#ffffff'), 0.6),
+    );
+    /* A hair under z = 0, scaled with the view so the depth buffer can still tell it from the box's underside. */
+    grid.position.set(0, 0, -Math.max(0.05, r / 2000));
+    scene.add(grid);
+    kit.current.grid = grid;
     frame?.(r, t);
     draw?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -184,6 +218,7 @@ export function StockView({ shape, active, legend }: { shape: StockShape; active
     <div className="machine-view" data-testid="materials-view" title="Left-drag to move · right-drag to rotate · wheel to zoom">
       <div ref={host} style={{ position: 'absolute', inset: 0 }} />
       <div className="machine-view-legend">{legend}</div>
+      {glOk && <Grid10Note testid="materials-grid10-note" style={GRID10_CORNER} />}
     </div>
   );
 }

@@ -23,6 +23,14 @@
 // off on every load because the stream costs the printer bandwidth. When on,
 // the card asks the bridge for the latest JPEG frame, one request at a time,
 // the next ~500 ms after the last finished. It is a view, never a control.
+// The frame appears the moment the toggle is pressed (founder 2026-12-01: "show
+// the camera canvas instantly, and show it is connecting, than show the error
+// message in the canvas"): a fixed 16:9 box the picture later fills, so nothing
+// jumps. Until the first frame it says it is connecting; a failure is written
+// INSIDE that box, and the loop keeps asking every 3 s, so the next frame clears
+// it. One ask waits at most CAM_WAIT_MS (the bridge itself gives up at 12 s and
+// says why). The error text is scrubbed of any stream address (camText): the
+// address carries the access code and must never be on screen.
 //
 // ⚠ TWO DIFFERENT STATUSES. `/v1/check` is a TCP connect to port 990:
 // "Reachable" says the X2D answers on the LAN, nothing more. `/v1/status` is
@@ -107,6 +115,15 @@ const plateTemp = (s: PrinterStatus) => {
   const target = s.bedTarget;
   return `${fmt(now)}/${fmt(target)}`;
 };
+/** How long one camera ask may take. The bridge answers within ~13.5 s (12 s wait for a frame, then a 1.5 s port probe). */
+const CAM_WAIT_MS = 15000;
+/** A camera failure in plain words, with any URL that carries a login (the stream address holds the access code) removed. */
+function camText(why: string): string {
+  return why
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s'"()<>]*@[^\s'"()<>]*/gi, '(camera address hidden)')
+    .replace(/\brtsps?:\/\/[^\s'"()<>]*/gi, '(camera address hidden)')
+    .replace(/\bbblp:[^\s@'"]*@/gi, '');
+}
 const fmt = (v: number | null | undefined, unit = '') => (typeof v === 'number' && Number.isFinite(v) ? `${Math.round(v)}${unit}` : '–');
 
 export function PrinterCard(p: PrinterCardProps) {
@@ -159,16 +176,17 @@ export function PrinterCard(p: PrinterCardProps) {
       if (cancelled) return;
       let wait = 500;
       try {
-        const buf = await printerRef.current.bytes('POST', '/v1/camera.jpg', undefined, 20000);
+        const buf = await printerRef.current.bytes('POST', '/v1/camera.jpg', undefined, CAM_WAIT_MS);
         if (cancelled) return;
         const url = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
         if (lastUrl) URL.revokeObjectURL(lastUrl);
         lastUrl = url;
+        // The error is cleared when the picture has LOADED (onLoad), not when bytes arrive: bytes the
+        // browser cannot decode would otherwise clear and re-raise it twice a second.
         setCamUrl(url);
-        setCamErr('');
       } catch (e) {
         if (cancelled) return;
-        setCamErr(e instanceof Error ? e.message : String(e));
+        setCamErr(camText(e instanceof Error ? e.message : String(e)));
         wait = 3000;
       }
       if (!cancelled) timer = setTimeout(() => void next(), wait);
@@ -420,7 +438,7 @@ export function PrinterCard(p: PrinterCardProps) {
           <ul className="p3d-warn" data-testid="p3d-hms">
             {status.hms.map((h) => (
               <li key={h.code}>
-                Printer message ({h.level}): {h.text ?? "Bambu's table has no description for this code"} · {h.code}
+                Printer message ({h.level}): {h.text ?? h.hint?.text ?? "Bambu's table has no description for this code"} · {h.code}
               </li>
             ))}
           </ul>
@@ -620,15 +638,33 @@ export function PrinterCard(p: PrinterCardProps) {
                 {camOn ? 'Hide camera' : 'Show camera'}
               </button>
             </div>
-            {camOn && camErr && (
-              <p className="p3d-err" data-testid="p3d-camera-err">
-                Camera: {camErr}
-              </p>
-            )}
-            {camOn && camUrl && (
+            {camOn && (
               <>
-                <img src={camUrl} alt="X2D camera" data-testid="p3d-camera-img" style={{ width: '100%' }} />
-                <p className="p3d-sub">Live view from the printer, about 2 frames a second.</p>
+                <div className={`p3d-camframe${camErr ? ' p3d-camframe-err' : ''}`} data-testid="p3d-camera-frame">
+                  {camUrl && (
+                    <img
+                      src={camUrl}
+                      alt="X2D camera"
+                      data-testid="p3d-camera-img"
+                      onLoad={() => setCamErr('')}
+                      onError={() => setCamErr('The printer sent a picture this browser cannot show.')}
+                    />
+                  )}
+                  {!camUrl && !camErr && (
+                    <div className="p3d-camover" role="status" aria-live="polite" data-testid="p3d-camera-connecting">
+                      <span className="p3d-spin" aria-hidden="true" />
+                      <span>Connecting to the camera…</span>
+                    </div>
+                  )}
+                  {camErr && (
+                    <div className="p3d-camover" role="alert" data-testid="p3d-camera-err">
+                      <strong>No picture from the camera.</strong>
+                      <span className="p3d-camwhy">{camErr}</span>
+                      <span className="p3d-camretry">Trying again every few seconds.</span>
+                    </div>
+                  )}
+                </div>
+                {camUrl && !camErr && <p className="p3d-sub">Live view from the printer, about 2 frames a second.</p>}
               </>
             )}
           </div>

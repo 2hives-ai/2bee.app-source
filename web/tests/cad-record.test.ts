@@ -145,22 +145,77 @@ test('the STL is a well-formed binary STL and does not start with "solid"', asyn
   assert.notEqual(header, 'solid');
 });
 
-test('saving over a name REPLACES it — the store does not silently keep both', async () => {
+test('saving over a name makes a NEW VERSION: one row in drawings, the old model kept (founder 2026-12-01)', async () => {
   const first = build('Same name', CUBE);
   const second = build('Same name', POCKET);
   assert.equal(first.built.ok, true);
   assert.equal(second.built.ok, true);
   if (!first.built.ok || !second.built.ok) return;
 
-  await store.saveCadModel(first.built.record, 1);
-  await store.saveCadModel(second.built.record, 2);
+  assert.deepEqual(await store.saveCadModel(first.built.record, 1), { rev: 1, archived: null });
+  assert.deepEqual(await store.saveCadModel(second.built.record, 2), { rev: 2, archived: 1 });
+  // An unchanged re-save is not a version.
+  assert.deepEqual(await store.saveCadModel(second.built.record, 3), { rev: 2, archived: null });
 
   const rows = (await store.list('drawings')).filter((i) => i.name === 'Same name');
-  assert.equal(rows.length, 1, 'one row, not two');
+  assert.equal(rows.length, 1, 'one row in the drawings list, not two');
   const back = await store.loadCadModel('Same name');
-  assert.equal(back?.item.data.cad.source, POCKET, 'the second save won');
+  assert.equal(back?.item.data.cad.source, POCKET, 'the second save is current');
+  assert.equal(back?.verification.status, 'ok', 'the version label does not break the checksums');
 
+  const versions = await store.listDrawingVersions('Same name');
+  assert.deepEqual(versions.map((v) => [v.rev, v.current]), [[2, true], [1, false]]);
+  assert.equal((versions[1].record as { cad: { source: string } }).cad.source, CUBE, 'version 1 is the first model');
+
+  // Removing the drawing removes its versions with it.
   await store.remove('drawings', 'Same name');
+  assert.deepEqual(await store.listDrawingVersions('Same name'), []);
+});
+
+test('a record saved before versions existed is version 1, and the next save is version 2', async () => {
+  const old = build('Legacy', CUBE);
+  const next = build('Legacy', POCKET);
+  if (!old.built.ok || !next.built.ok) return assert.fail('build');
+  const { rev: _drop, ...legacy } = old.built.record as typeof old.built.record & { rev?: number };
+  void _drop;
+  await store.save('drawings', 'Legacy', legacy, 5); // written the old way: no `rev`
+  assert.equal(await store.drawingRev('Legacy'), 1);
+  assert.deepEqual(await store.saveCadModel(next.built.record, 6), { rev: 2, archived: 1 });
+  await store.remove('drawings', 'Legacy');
+});
+
+test('merging numbered copies makes versions in SAVE order and removes the copies', async () => {
+  const srcs = ['cube([1,1,1]);', 'cube([2,2,2]);', 'cube([3,3,3]);', 'cube([4,4,4]);'];
+  const recs = srcs.map((s, i) => build(['M', 'M 2', 'M 3', 'M 3'][i], s).built);
+  if (!recs.every((r) => r.ok)) return assert.fail('build');
+  const ok = recs as Extract<(typeof recs)[number], { ok: true }>[];
+  // "M 3" was saved twice (it has a version of its own); "M 2" is older than "M".
+  await store.saveCadModel(ok[1].record, 10); // M 2
+  await store.saveCadModel(ok[0].record, 20); // M
+  await store.saveCadModel(ok[2].record, 30); // M 3 v1
+  await store.saveCadModel(ok[3].record, 40); // M 3 v2
+
+  const r = await store.mergeDrawingCopies('M', ['M', 'M 2', 'M 3']);
+  assert.deepEqual(r, { rev: 4, merged: 3 });
+  const names = (await store.list('drawings')).map((i) => i.name).filter((n) => n.startsWith('M'));
+  assert.deepEqual(names, ['M'], 'the copies are gone from the drawings list');
+  const v = await store.listDrawingVersions('M');
+  assert.deepEqual(
+    v.map((x) => [x.rev, (x.record as { cad: { source: string } }).cad.source, x.current]),
+    [
+      [4, srcs[3], true],
+      [3, srcs[2], false],
+      [2, srcs[0], false],
+      [1, srcs[1], false],
+    ],
+  );
+  assert.equal((await store.loadCadModel('M'))?.verification.status, 'ok');
+  assert.deepEqual(await store.listDrawingVersions('M 3'), [], 'no versions left behind under a copy name');
+
+  // A merge that names something missing moves nothing.
+  await assert.rejects(store.mergeDrawingCopies('M', ['M', 'M 9']), /no longer saved/);
+  assert.equal((await store.listDrawingVersions('M')).length, 4);
+  await store.remove('drawings', 'M');
 });
 
 // ---------------------------------------------------------------------------
@@ -532,6 +587,7 @@ test('a file exported today carries the collection list and the warning for an o
     'spoilboards',
     'operations',
     'inventory',
+    'drawing_versions',
   ]);
   assert.match(parsed.note, /OLDER build/);
   // And it round-trips through the importer that reads it.
@@ -542,4 +598,92 @@ test('a file exported today carries the collection list and the warning for an o
 
 test('a file that is not ours is refused by its kind, not parsed hopefully', async () => {
   await assert.rejects(() => store.importAll(JSON.stringify({ kind: 'something else' }), 8), /not a 2bee.slicer store file/);
+});
+
+// ---------------------------------------------------------------------------
+// Bug hunt 2026-12-01 on the drawing versions: each test below was a confirmed loss
+// ---------------------------------------------------------------------------
+
+test('a DRAWING FILE saved over a model name keeps the model as a version (cnc Save/Replace)', async () => {
+  const m = build('Q', CUBE);
+  if (!m.built.ok) return assert.fail('build');
+  await store.saveCadModel(m.built.record, 1);
+  await store.save('drawings', 'Q', { bytes: new Uint8Array([1, 2, 3]), format: 'dxf', name: 'Q' }, 2);
+  const v = await store.listDrawingVersions('Q');
+  assert.deepEqual(v.map((x) => [x.rev, x.current, isCadRecord(x.record)]), [[2, true, false], [1, false, true]]);
+  assert.equal(await store.remove('drawings', 'Q'), 1, 'remove says how many earlier versions went with it');
+});
+
+test('a merge refuses a copy whose earlier version is a drawing file, and the refusal ROLLS BACK', async () => {
+  const a = build('Shelf', CUBE);
+  const b = build('Shelf 2', POCKET);
+  if (!a.built.ok || !b.built.ok) return assert.fail('build');
+  await store.save('drawings', 'Shelf', { bytes: new Uint8Array([9]), format: 'dxf', name: 'Shelf' }, 1);
+  await store.saveCadModel(a.built.record, 2); // the DXF becomes Shelf v1
+  await store.saveCadModel(b.built.record, 3);
+  await assert.rejects(store.mergeDrawingCopies('Shelf', ['Shelf', 'Shelf 2']), /drawing file/);
+  assert.equal((await store.listDrawingVersions('Shelf')).length, 2, 'Shelf still has both versions');
+  assert.equal((await store.listDrawingVersions('Shelf 2')).length, 1, 'the copy is still there');
+  await store.remove('drawings', 'Shelf');
+  await store.remove('drawings', 'Shelf 2');
+});
+
+test('the fake store rolls back an aborted transaction (the control the merge refusal relies on)', async () => {
+  /* Negative control for the test above: if abort did NOT roll back, a refusal after a delete would leave the
+   * delete applied. Driven through the fake directly, so it fails if the fake stops modelling rollback. */
+  await store.save('machines', 'keep-me', { a: 1 }, 1);
+  const db = await new Promise<IDBDatabase>((res) => {
+    const r = (globalThis.indexedDB as IDBFactory).open('2bee.slicer');
+    r.onsuccess = () => res(r.result);
+  });
+  const t = db.transaction(['machines'], 'readwrite');
+  t.objectStore('machines').delete('keep-me');
+  t.abort();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(await store.load('machines', 'keep-me'), 'abort rolled the delete back');
+  await store.remove('machines', 'keep-me');
+});
+
+test('export then import keeps mesh BYTES as bytes: the model verifies, and an old numbered-object backup still imports', async () => {
+  const m = build('Round trip', POCKET);
+  if (!m.built.ok) return assert.fail('build');
+  await store.saveCadModel(m.built.record, 1);
+  const text = await store.exportAll();
+  assert.match(text, /"__bytes": true/, 'bytes are written as base64, not as a numbered object');
+  await store.remove('drawings', 'Round trip');
+  await store.importAll(text, 5);
+  const back = await store.loadCadModel('Round trip');
+  assert.ok(back?.item.data.bytes instanceof Uint8Array, 'bytes came back as a Uint8Array');
+  assert.equal(back?.verification.status, 'ok', 'the imported model verifies');
+  await store.remove('drawings', 'Round trip');
+
+  // A file written before this fix: bytes as {"0":..,"1":..}.
+  const legacy = JSON.parse(text, (_k, v) => (v && v.__bytes ? Object.fromEntries([...Buffer.from(v.b64, 'base64')].map((b, i) => [String(i), b])) : v));
+  await store.importAll(JSON.stringify(legacy), 6);
+  assert.equal((await store.loadCadModel('Round trip'))?.verification.status, 'ok', 'an old backup imports and verifies');
+  await store.remove('drawings', 'Round trip');
+});
+
+test('import never destroys a local model or overwrites a local version', async () => {
+  const v1 = build('P', CUBE);
+  const v2 = build('P', POCKET);
+  if (!v1.built.ok || !v2.built.ok) return assert.fail('build');
+  await store.saveCadModel(v1.built.record, 1);
+  const old = await store.exportAll(); // P at version 1
+  await store.saveCadModel(v2.built.record, 2); // local P at version 2, v1 archived
+  const r = await store.importAll(old, 3);
+  assert.ok(r.replaced.includes('drawings/P'));
+  const v = await store.listDrawingVersions('P');
+  assert.deepEqual(v.map((x) => x.rev), [3, 2, 1], 'the local version 2 is kept; the imported model is version 3');
+  assert.equal((v[1].record as { cad: { source: string } }).cad.source, POCKET);
+  assert.equal(new Set(v.map((x) => x.rev)).size, v.length, 'no two versions share a number');
+
+  // A version in the file under a number this browser already has is NOT taken, and says so.
+  const withVersion = await store.exportAll();
+  const v3 = build('P', 'cube([3,3,3]);').built;
+  if (!v3.ok) return assert.fail('build');
+  await store.saveCadModel(v3.record, 4);
+  const r2 = await store.importAll(withVersion, 5);
+  assert.ok(r2.notTaken.length > 0 && r2.notTaken.every((n) => /already has a version/.test(n)), r2.notTaken.join('; '));
+  await store.remove('drawings', 'P');
 });

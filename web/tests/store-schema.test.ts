@@ -37,13 +37,14 @@ import assert from 'node:assert/strict';
 import { installFakeIndexedDb } from './fake-indexeddb.mjs';
 
 const DB_NAME = '2bee.slicer';
-const ALL_STORES = ['machines', 'workpieces', 'drawings', 'spoilboards', 'operations', 'inventory'];
+const ALL_STORES = ['machines', 'workpieces', 'drawings', 'spoilboards', 'operations', 'inventory', 'drawing_versions'];
 
-/* 🔴 SEEDED AT GENERATION 4 — ABOVE THIS BUILD'S OWN — WHICH IS THE FOUNDER'S
- * STATE, and seeded BEFORE `store.ts` is imported so the module's first open
- * meets it. A test that started from an empty browser would pass with the fix
+/* 🔴 SEEDED ONE GENERATION ABOVE THIS BUILD'S OWN — THE SHAPE OF THE FOUNDER'S
+ * STATE (his was 4 against a build at 3; since `drawing_versions`, 2026-12-01, the
+ * build is at 4, so the seed is 5) — and seeded BEFORE `store.ts` is imported so
+ * the module's first open meets it. A test that started from an empty browser would pass with the fix
  * reverted, i.e. it would agree with the defect. */
-installFakeIndexedDb({ name: DB_NAME, version: 4, stores: ALL_STORES });
+installFakeIndexedDb({ name: DB_NAME, version: 5, stores: ALL_STORES });
 
 const store = await import('../src/store.ts');
 
@@ -72,7 +73,7 @@ test('the stand-in still refuses an open BELOW the on-disk version, in Chrome’
    * produced on every single call. If this test ever says `opened`, the fake has
    * stopped modelling the refusal and everything below is vacuous. */
   assert.match(outcome, /VersionError/);
-  assert.match(outcome, /The requested version \(3\) is less than the existing version \(4\)/);
+  assert.match(outcome, /The requested version \(3\) is less than the existing version \(5\)/);
 });
 
 // ---------------------------------------------------------------------------
@@ -102,7 +103,7 @@ test('opening a database that is already complete does NOT bump its version', as
    * user's schema performed by an app that had nothing to change. The upgrade is
    * driven by a MISSING STORE, by name, and by nothing else. */
   await store.list('machines');
-  assert.equal(onDisk().version, 4, 'the store upgraded a database that was already complete');
+  assert.equal(onDisk().version, 5, 'the store upgraded a database that was already complete');
 });
 
 test('the note names the newer build instead of throwing its error', () => {
@@ -110,7 +111,7 @@ test('the note names the newer build instead of throwing its error', () => {
   assert.ok(note, 'nothing was said about a database written by a build this one is not');
   /* The FACT the `VersionError` was carrying, kept: another build owns this
    * data. What is dropped is the consequence — that everything stops. */
-  assert.match(note!, /generation 4/);
+  assert.match(note!, /generation 5/);
   assert.match(note!, new RegExp(`declares ${store.DB_VERSION}`));
   assert.match(note!, /NEWER build/);
   /* 🔴 IT MUST SAY THE APP IS STILL WORKING. A note that only reported the
@@ -178,12 +179,12 @@ test('DB_VERSION is pinned to the exact collection list it stamps into export fi
    * `DB_VERSION` and update BOTH lists below in the same commit. */
   assert.deepEqual(
     store.COLLECTIONS,
-    ['machines', 'workpieces', 'drawings', 'spoilboards', 'operations', 'inventory'],
+    ['machines', 'workpieces', 'drawings', 'spoilboards', 'operations', 'inventory', 'drawing_versions'],
     'COLLECTIONS changed — see this test’s comment: DB_VERSION has to move with it'
   );
   assert.equal(
     store.DB_VERSION,
-    3,
-    'the collection list above is the one that shipped at generation 3; a change to it needs a bump'
+    4,
+    'the collection list above is the one that shipped at generation 4 (drawing_versions, 2026-12-01); a change to it needs a bump'
   );
 });

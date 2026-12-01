@@ -488,7 +488,8 @@ export interface PrinterStatus {
   /** print_error described from Bambu's X2D table; null when 0 or not in the table. */
   errorText?: string | null;
   /** The printer's HMS messages. text null = Bambu's table has no description for that code. */
-  hms?: { code: string; level: string; text: string | null }[];
+  /** `hint`: what can be said about a code Bambu's table has no text for (bridge `hmsHint`); never Bambu's text for THIS code. */
+  hms?: { code: string; level: string; text: string | null; hint?: { from: 'other-level' | 'group' | 'module'; text: string } | null }[];
   /** What the printer is doing now (stg_cur), named from Bambu Studio's table; null when idle. */
   stage?: { id: number; name: string } | null;
   /** Print speed level 1-4 (Silent, Standard, Sport, Ludicrous). */

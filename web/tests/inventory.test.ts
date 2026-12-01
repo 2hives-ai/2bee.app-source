@@ -412,5 +412,5 @@ test('the store file declares the new collection, so an older build reports it r
   const text = await store.exportAll();
   const parsed = JSON.parse(text);
   assert.ok(parsed.collections.includes('inventory'));
-  assert.equal(parsed.version, 3);
+  assert.equal(parsed.version, 4, 'generation 4 since drawing_versions (2026-12-01); inventory arrived at 3');
 });

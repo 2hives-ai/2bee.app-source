@@ -100,8 +100,8 @@ export function useSaved<T>(
   const remove = useCallback(
     async (name: string) => {
       try {
-        await removeItem(collection, name);
-        setNote(`deleted "${name}"`);
+        const versions = await removeItem(collection, name);
+        setNote(`deleted "${name}"${versions ? ` and its ${versions} earlier version${versions === 1 ? '' : 's'}` : ''}`);
         refresh();
       } catch (e) {
         setNote(String(e instanceof Error ? e.message : e));

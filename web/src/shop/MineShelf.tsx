@@ -9,6 +9,63 @@ import { requestOpenIn, type HandoffTarget, type OpenTarget } from './handoff';
 import { designToCnc, recordStandsUp } from './toCnc';
 import { ARCHIVE_TITLE } from './archive';
 import { listMine, meshFromRecord, mineCnc, mineDesign, mineNote, mineSubject, type MineItem } from './mine';
+import { findCopyGroups, type CopyGroup } from '../cad/saveName';
+import { mergeDrawingCopies } from '../store';
+import { readThumbnail, saveThumbnail } from '../cnc/thumbnail';
+
+/**
+ * The merge offer for copies the old Save left behind (`Bracket`, `Bracket 2`, … `Bracket 6`), founder 2026-12-01:
+ * *"merge the old copies"*. Every name is listed and nothing moves until the button is pressed: a name ending in a
+ * number is a pattern, not proof that it is a copy (`saveName.ts::findCopyGroups`).
+ */
+function MergeCopies({ items }: { items: MineItem[] }) {
+  const groups = useMemo(
+    () => findCopyGroups(items.map((m) => ({ name: m.title, saved_at: m.savedAt, data: m.rec }))),
+    [items],
+  );
+  const [busy, setBusy] = useState<string | null>(null);
+  const [said, setSaid] = useState<{ ok: boolean; text: string } | null>(null);
+  const merge = async (g: CopyGroup) => {
+    setBusy(g.base);
+    setSaid(null);
+    /* The newest copy's picture becomes the merged design's picture (pictures are filed by name). */
+    const newest = items.filter((m) => g.names.includes(m.title)).sort((a, b) => b.savedAt - a.savedAt)[0];
+    const pic = newest ? readThumbnail(newest.title) : null;
+    try {
+      const r = await mergeDrawingCopies(g.base, g.names);
+      if (pic && newest.title !== g.base) saveThumbnail(g.base, pic.dataUrl);
+      setSaid({ ok: true, text: `Merged ${r.merged} copies into “${g.base}”. Version ${r.rev} is the latest; the earlier ones open from its version list in cad.` });
+    } catch (e) {
+      setSaid({ ok: false, text: `Not merged: ${e instanceof Error ? e.message : String(e)}` });
+    } finally {
+      setBusy(null);
+    }
+  };
+  if (groups.length === 0 && !said) return null;
+  return (
+    <div className="shop-merge" data-testid="shop-mine-merge">
+      {groups.map((g) => (
+        <p key={g.base} data-testid="shop-mine-merge-group">
+          These look like copies of one design, saved under {g.names.length} names:{' '}
+          {g.names.map((n, i) => (
+            <span key={n}>
+              {i ? ', ' : ''}“{n}”
+            </span>
+          ))}
+          .{' '}
+          <button type="button" disabled={busy !== null} data-testid="shop-mine-merge-go" onClick={() => void merge(g)}>
+            {busy === g.base ? 'Merging…' : `Merge into versions of “${g.base}”`}
+          </button>
+        </p>
+      ))}
+      {said ? (
+        <p className={said.ok ? 'note' : 'bad'} role="status" data-testid="shop-mine-merge-said">
+          {said.text}
+        </p>
+      ) : null}
+    </div>
+  );
+}
 
 /** The user's saved items, re-read on every store change. Lifted so the page can show the count. */
 export function useMine(): { items: MineItem[] | null; error: string | null } {
@@ -118,6 +175,7 @@ export function MineShelf({
   }
   return (
     <>
+      <MergeCopies items={items} />
       {failed ? (
         <p className="shop-failed" role="alert" data-testid="shop-mine-failed">
           {failed}

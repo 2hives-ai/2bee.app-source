@@ -102,6 +102,7 @@ export function mineCnc(m: MineItem): CncHandoff {
 export function mineNote(m: MineItem): string {
   if (!m.rec) return 'A drawing file you saved in cnc. It has no 2bee.cad source, so it opens in cnc only.';
   const parts: string[] = [];
+  if (typeof m.rec.rev === 'number' && m.rec.rev > 1) parts.push(`Version ${m.rec.rev}; open it in cad to see the earlier ones.`);
   if (m.verification && m.verification.status !== 'ok') parts.push(`${m.verification.status.toUpperCase()}: ${m.verification.why}`);
   parts.push(
     m.rec.cad.complete

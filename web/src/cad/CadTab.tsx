@@ -19,7 +19,7 @@ import { CadEditor, marksFromConsole, type CadEditorHandle } from './editor';
 import { CadConsole, consoleBadge, consoleLines } from './console';
 import { CadOpen, MOUNT_A_FOLDER } from './open';
 import { claimPending, subscribeHandoff, type PendingDesign } from '../shop/handoff';
-import { suggestSaveName, uniqueName } from './saveName';
+import { prefillName, suggestSaveName } from './saveName';
 import ObjectPicker, { type ObjectItem } from '../ObjectPicker';
 import { buildCadRecord as buildCadRecordForView, isCadRecord, type CadBuild } from './record';
 import { buildMachineRecord, resolutionSentence, type MachineBuild } from './machine';
@@ -60,12 +60,13 @@ import {
   sessionFiles,
   type CadSession,
 } from './session';
-import { list as listSaved, saveCadModel } from '../store';
+import { drawingRev, list as listSaved, listDrawingVersions, revOf as revOfData, saveCadModel, type VersionRow } from '../store';
 import { CAD_DEFAULT_PROJECTION, readProjection, type Projection } from '../projection';
 import { CadChat } from './CadChat';
 import { CadAnim, mentionsT } from './CadAnim';
 import { captureCanvas, saveThumbnail } from '../cnc/thumbnail';
 import { designToCnc, designToStl } from '../shop/toCnc';
+import { mineDesign, toMineItem } from '../shop/mine';
 import { requestOpenIn } from '../shop/handoff';
 import { cadGates, cadMaySend } from './cadGates';
 import { readPrinters } from '../machines/printers';
@@ -739,7 +740,7 @@ function savedClosure(m: MachineSource): { path: string; files: Record<string, s
 async function writeCadModel(args: {
   name: string;
   machine: MachineSource;
-}): Promise<{ ok: true; stored: string } | { ok: false; why: string }> {
+}): Promise<{ ok: true; stored: string; rev: number } | { ok: false; why: string }> {
   const built = machineBuild(args.machine, args.name, Date.now());
   if (!built.ok) return { ok: false, why: `${built.refusal.headline}. ${built.refusal.detail}` };
   const closure = savedClosure(args.machine);
@@ -747,8 +748,9 @@ async function writeCadModel(args: {
     built.record.cad.path = closure.path;
     built.record.cad.files = closure.files;
   }
+  let rev: number;
   try {
-    await saveCadModel(built.record, Date.now());
+    rev = (await saveCadModel(built.record, Date.now())).rev;
   } catch (e) {
     return { ok: false, why: String(e instanceof Error ? e.message : e) };
   }
@@ -756,7 +758,7 @@ async function writeCadModel(args: {
    * differ whenever the mesh is a keystroke behind, and calling the editor
    * "saved" on the strength of a record built from a different string is how
    * unsaved work gets discarded by an open with no warning. */
-  return { ok: true, stored: built.record.cad.source };
+  return { ok: true, stored: built.record.cad.source, rev };
 }
 
 /**
@@ -817,20 +819,20 @@ function SaveDialog({
   /** Prefill for a model with no name yet (`saveName.ts`); made unique against the saved list once it is read. */
   suggestion: string;
   /** Told the exact text that was stored AND the name it was stored under. */
-  onSaved(source: string, name: string): void;
+  onSaved(source: string, name: string, rev: number): void;
   onClose(): void;
 }) {
   const [name, setName] = useState(initialName);
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
-  const [existing, setExisting] = useState<{ name: string; savedAt: number; isCad: boolean }[]>([]);
+  const [existing, setExisting] = useState<{ name: string; savedAt: number; isCad: boolean; rev: number; data: unknown }[]>([]);
   const [namesRead, setNamesRead] = useState(false);
 
   const refreshNames = useCallback(() => {
     listSaved('drawings')
       .then((items) => {
         setExisting(
-          items.map((i) => ({ name: i.name, savedAt: i.saved_at, isCad: isCadRecord(i.data) })),
+          items.map((i) => ({ name: i.name, savedAt: i.saved_at, isCad: isCadRecord(i.data), rev: revOfData(i.data), data: i.data })),
         );
         setNamesRead(true);
       })
@@ -843,12 +845,12 @@ function SaveDialog({
   useEffect(refreshNames, [refreshNames]);
   const typed = useRef(false);
   const nameInput = useRef<HTMLInputElement | null>(null);
-  // Prefill only after the list is read: a prefill that is a saved name would turn Save into a silent Replace.
+  // Prefill only after the list is read: the same design's name (a new version) or a free one (`saveName.ts`).
   useEffect(() => {
     if (!namesRead || initialName || typed.current) return;
-    setName(uniqueName(suggestion, existing.map((e) => e.name)));
+    setName(prefillName(suggestion, existing.map((e) => ({ name: e.name, saved_at: e.savedAt, data: e.data })), machine.path));
     requestAnimationFrame(() => nameInput.current?.select());
-  }, [namesRead, existing, initialName, suggestion]);
+  }, [namesRead, existing, initialName, suggestion, machine.path]);
 
   /* 🔴 THE SAME GATE, CALLED TWICE, rather than one call plus a copy of its
    * conditions. This build is thrown away — it exists only so the control can
@@ -862,6 +864,7 @@ function SaveDialog({
   const clean = name.trim();
   const hit = namesRead ? existing.find((e) => e.name === clean) : undefined;
   const taken = !!hit;
+  const unchanged = !!hit && isCadRecord(hit.data) && hit.data.cad.source === machine.source;
   const blocked = stale
     ? 'the preview is still catching up with the editor — the mesh on screen is of the previous source. ' +
       'A model saved now would store a mesh that does not belong to its source. It clears in a moment.'
@@ -885,8 +888,8 @@ function SaveDialog({
         id: e.name,
         name: e.name,
         detail: e.isCad
-          ? 'a 2bee.cad model · saving under this name REPLACES it'
-          : 'an imported drawing (no 2bee.cad source) · saving under this name REPLACES it',
+          ? `a 2bee.cad model, version ${e.rev} · saving under this name makes version ${e.rev + 1}`
+          : `an imported drawing (no 2bee.cad source) · saving under this name makes version ${e.rev + 1}; the drawing is kept as version ${e.rev}`,
         properties: [
           {
             label: 'Where this came from',
@@ -897,8 +900,8 @@ function SaveDialog({
           {
             label: 'What choosing it does',
             value:
-              'It puts this name in the box. Saving then REPLACES this record with the model in the ' +
-              'editor, and the old one is gone — there is no undo.',
+              `It puts this name in the box. Saving then makes the model in the editor version ${e.rev + 1} of ` +
+              `this name. Version ${e.rev} is kept and can be opened again from the version list in cad.`,
           },
         ],
       })),
@@ -916,7 +919,7 @@ function SaveDialog({
       }
       /* ⚠ SILENT ON SUCCESS. The dialog closes and the drawings list has it;
        * a strip saying it worked is the alert this pass removed everywhere. */
-      onSaved(out.stored, clean);
+      onSaved(out.stored, clean, out.rev);
       onClose();
     } finally {
       setBusy(false);
@@ -935,7 +938,7 @@ function SaveDialog({
       </p>
 
       <ObjectPicker
-        label="Already saved in this browser — choosing one REPLACES it"
+        label="Already saved in this browser — choosing one saves a new version of it"
         testid="cad-save-picker"
         mode="single"
         placeholder={rows.length ? 'choose a name to replace…' : 'nothing is saved in this browser yet'}
@@ -981,18 +984,24 @@ function SaveDialog({
               a name collision and never asks; the moment to know that is before
               the press, not in the note afterwards. While the name list is
               unreadable the button will not claim either — it says so instead. */}
-          {!namesRead ? 'Save (name list unread)' : taken ? `REPLACE "${clean}"` : 'Save to drawings'}
+          {!namesRead
+            ? 'Save (name list unread)'
+            : unchanged
+              ? `Save (no change, stays version ${hit?.rev})`
+              : taken
+                ? `Save as version ${(hit?.rev ?? 0) + 1}`
+                : 'Save to drawings'}
         </button>
         <button type="button" data-testid="cad-save-cancel" onClick={onClose}>
           Cancel
         </button>
       </div>
 
-      {taken ? (
+      {taken && !unchanged ? (
         <p className="warn" data-testid="cad-save-replaces" style={{ margin: '0 0 6px' }}>
           A {hit?.isCad ? '2bee.cad model' : 'drawing'} called <strong>{clean}</strong> is already saved
-          in this browser. Saving REPLACES it, and the old one is gone — there is no server copy and no
-          undo.
+          in this browser (version {hit?.rev}). Saving makes this version {(hit?.rev ?? 0) + 1}; version {hit?.rev} is
+          kept. All versions live in this browser only: clearing site data deletes them.
         </p>
       ) : null}
 
@@ -1090,28 +1099,33 @@ function QuickSave({
   initialName: string;
   /** Prefill for a design that has no saved name yet (`saveName.ts`); made unique against the saved list. */
   suggestion: string;
-  onSaved: (storedSource: string, name: string) => void;
+  onSaved: (storedSource: string, name: string, rev: number) => void;
   onClose: () => void;
 }) {
   const [name, setName] = useState(initialName);
-  const [names, setNames] = useState<string[] | null>(null);
+  const [rows, setRows] = useState<{ name: string; saved_at: number; data: unknown }[] | null>(null);
   const typed = useRef(false);
   const nameInput = useRef<HTMLInputElement | null>(null);
-  // Prefill once the saved list is known, so the prefill is never a name that would silently REPLACE a record.
+  // Prefill once the saved list is known: the same design's name (a new version) or a free one (`saveName.ts`).
   useEffect(() => {
-    if (names === null || initialName || typed.current) return;
-    setName(uniqueName(suggestion, names));
+    if (rows === null || initialName || typed.current) return;
+    setName(prefillName(suggestion, rows, machine.path));
     requestAnimationFrame(() => nameInput.current?.select());
-  }, [names, initialName, suggestion]);
+  }, [rows, initialName, suggestion, machine.path]);
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     listSaved('drawings')
-      .then((items) => setNames(items.map((i) => i.name)))
+      .then((items) => setRows(items))
       .catch((e) => setNote(`Could not read the saved list: ${String(e)}`));
   }, []);
+  const names = rows?.map((r) => r.name) ?? null;
   const clean = name.trim();
-  const taken = names?.includes(clean) ?? false;
+  const hit = rows?.find((r) => r.name === clean);
+  const taken = !!hit;
+  const nextRev = hit ? revOfData(hit.data) + 1 : 1;
+  /* The store keeps an unchanged model at its number (`saveCadModel`); the button must not promise a new one. */
+  const unchanged = !!hit && isCadRecord(hit.data) && hit.data.cad.source === machine.source;
   const blocked = stale ? 'Wait a moment, the model is still updating.' : !clean ? null : names === null ? 'Reading the saved list…' : null;
   const save = async () => {
     if (!clean || blocked || busy) return;
@@ -1122,7 +1136,7 @@ function QuickSave({
       setNote(`Not saved: ${out.why}`);
       return;
     }
-    onSaved(out.stored, clean);
+    onSaved(out.stored, clean, out.rev);
     onClose();
   };
   return (
@@ -1149,14 +1163,65 @@ function QuickSave({
         }}
       />
       <button type="submit" className="primary" disabled={!clean || !!blocked || busy} data-testid="cad-quick-save-go">
-        {taken ? 'Replace' : 'Save'}
+        {unchanged ? `Save (no change, stays version ${nextRev - 1})` : taken ? `Save as version ${nextRev}` : 'Save'}
       </button>
       <button type="button" onClick={onClose}>
         Cancel
       </button>
-      {taken ? <span className="warn">Replaces the saved “{clean}”.</span> : null}
+      {taken && !unchanged ? <span className="note">New version of the saved “{clean}”; version {nextRev - 1} is kept.</span> : null}
       {blocked || note ? <span className={note ? 'bad' : 'note'}>{note || blocked}</span> : null}
     </form>
+  );
+}
+
+/**
+ * The saved versions of one design, newest first (founder 2026-12-01). Opening an older one puts its source in the
+ * editor UNSAVED, under the design's name as the Save prefill, so saving it makes the next version: nothing is
+ * overwritten and the versions in between stay.
+ */
+function VersionList({ name, onOpen, onClose }: { name: string; onOpen: (row: VersionRow) => void; onClose: () => void }) {
+  const [rows, setRows] = useState<VersionRow[] | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    listDrawingVersions(name).then(
+      (r) => live && setRows(r),
+      (e) => live && setErr(`Could not read the versions: ${String(e)}`),
+    );
+    return () => {
+      live = false;
+    };
+  }, [name]);
+  return (
+    <div className="cad-versions" data-testid="cad-versions">
+      <div className="cad-versions-head">
+        <strong>Versions of “{name}”</strong>
+        <button type="button" onClick={onClose}>
+          Close
+        </button>
+      </div>
+      {err ? <p className="bad">{err}</p> : null}
+      {rows === null && !err ? <p className="note">Reading…</p> : null}
+      {rows?.length === 1 ? <p className="note">Only one version so far. Each Save under this name adds one.</p> : null}
+      <ul>
+        {(rows ?? []).map((r) => (
+          <li key={r.rev} data-testid="cad-version-row">
+            <span>
+              Version {r.rev} · {new Date(r.saved_at).toLocaleString()}
+              {r.current ? ' · latest' : ''}
+            </span>
+            {isCadRecord(r.record) ? (
+              <button type="button" data-testid="cad-version-open" onClick={() => onOpen(r)}>
+                Open
+              </button>
+            ) : (
+              <span className="note">drawing file, opens in cnc only</span>
+            )}
+          </li>
+        ))}
+      </ul>
+      <p className="note">Kept in this browser only. Clearing site data deletes every version.</p>
+    </div>
   );
 }
 
@@ -1481,6 +1546,35 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
    * Clearing costs one dialog; not clearing costs a record.
    */
   const [savedName, setSavedName] = useState<string | null>(opened?.savedName ?? null);
+  /** The version number of `savedName` in the store, read back after every save/open; `null` while unknown. */
+  const [savedRev, setSavedRev] = useState<number | null>(null);
+  const [revTick, setRevTick] = useState(0);
+  const [versionsShowing, setVersionsShowing] = useState(false);
+  useEffect(() => {
+    setSavedRev(null);
+    if (!savedName) return;
+    let live = true;
+    drawingRev(savedName).then(
+      (r) => {
+        if (!live) return;
+        setSavedRev(r);
+        /* The record is gone (deleted, or merged into another name from Mine): this text is no longer that save. */
+        if (r === null) setSavedName(null);
+      },
+      () => live && setSavedRev(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [savedName, revTick]);
+  useEffect(() => {
+    const bump = (ev: Event) => {
+      const c = (ev as CustomEvent<{ collection?: string }>).detail?.collection;
+      if (!c || c === 'drawings') setRevTick((t) => t + 1);
+    };
+    window.addEventListener('store-changed', bump);
+    return () => window.removeEventListener('store-changed', bump);
+  }, []);
   /** The catalogue title of the design last opened from the Designs tab: the first choice for the Save prefill. */
   const [designTitle, setDesignTitle] = useState<string | null>(null);
 
@@ -1523,7 +1617,9 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
         setCadPick(null);
         setCadAutoAsk(null);
       }
-      replaceEditor(`the design "${d.title}"`, d.source, null);
+      /* A design opened from Mine IS the saved record (`shop/mine.ts`, id `mine:<name>`): it keeps that name, so the
+       * status line says which version is open and Save makes the next one (founder 2026-12-01). */
+      replaceEditor(`the design "${d.title}"`, d.source, d.id.startsWith('mine:') ? d.title : null);
     },
     [replaceEditor],
   );
@@ -1582,9 +1678,11 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
 
   /** A save moved what is on disk, and gave this model a name. */
   const onSaved = useCallback(
-    (storedSource: string, name: string) => {
+    (storedSource: string, name: string, rev: number) => {
       setBaseline(storedSource);
       setSavedName(name);
+      setSavedRev(rev);
+      setRevTick((t) => t + 1);
       /* Founder 2026-11-13: "when I save the design in cad save the thumb with it so
        * it will appear in the design list". Same capture as "Save thumbnail", filed
        * under the saved name, which is the Mine card's title (shop/mine.ts). A
@@ -1920,7 +2018,7 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
             break;
           }
           void writeCadModel({ name: savedName, machine }).then((out) => {
-            if (out.ok) onSaved(out.stored, savedName);
+            if (out.ok) onSaved(out.stored, savedName, out.rev);
             else setReport({ title: 'Save REFUSED — nothing was written', lines: [out.why], tone: 'bad' });
           });
           break;
@@ -2324,6 +2422,18 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
         <div className="cad-simple-view">
           {/* the Files line in the chat view too (founder 2026-11-30: it existed only in the code view) */}
           <FilesLine files={designFiles(selfPath, src, parsed.reads, library.files)} onOpen={(path) => openFileAndAsk(path, '')} />
+          {versionsShowing && savedName ? (
+            <VersionList
+              name={savedName}
+              onOpen={(row) => {
+                const d = mineDesign(toMineItem({ name: savedName, saved_at: row.saved_at, data: row.record }));
+                setVersionsShowing(false);
+                if (!d) return;
+                acceptDesign({ ...d, id: `version:${savedName}:${row.rev}` });
+              }}
+              onClose={() => setVersionsShowing(false)}
+            />
+          ) : null}
           <div className="cad-simple-bar">
             {saveShowing ? (
               <QuickSave
@@ -2357,10 +2467,20 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
                   </span>
                 ) : dirty ? (
                   <span className="note" data-testid="cad-dirty">
-                    {savedName ? `Not saved · ${savedName}` : 'Not saved'}
+                    {savedName ? `Not saved · ${savedName}${savedRev ? ` · version ${savedRev}` : ''}` : 'Not saved'}
                   </span>
                 ) : savedName ? (
-                  <span className="note">Saved · {savedName}</span>
+                  <button
+                    type="button"
+                    className="cad-saved-version"
+                    data-testid="cad-saved"
+                    aria-expanded={versionsShowing}
+                    title="Show the saved versions of this design"
+                    onClick={() => setVersionsShowing((v) => !v)}
+                  >
+                    Saved · {savedName}
+                    {savedRev ? ` · version ${savedRev}` : ''}
+                  </button>
                 ) : null}
                 {/* Founder 2026-10-16: "when I am in cad able to open the current cad in cnc
                     or 3d". The SAME routes as the design page's buttons (shop/toCnc.ts):

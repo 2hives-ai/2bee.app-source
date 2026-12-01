@@ -825,6 +825,8 @@ em.warn[data-testid="mm-only-slot"] {
   outline: 2px solid var(--accent); outline-offset: -1px;
 }
 .shop-failed { color: var(--bad); margin: 0 0 12px; }
+.shop-merge { margin: 0 0 12px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius); }
+.shop-merge p { margin: 4px 0; }
 .shop-empty, .shop-note { color: var(--muted); padding: 24px 28px; }
 .shop-note-warn { max-width: 80ch; }
 .shop-note-warn h2 { color: var(--warn); font-size: 1.1rem; }
@@ -1142,6 +1144,12 @@ em.warn[data-testid="mm-only-slot"] {
 .cad-simple-view { display: flex; flex-direction: column; min-width: 0; min-height: 0; gap: 8px; }
 .cad-simple-bar { display: flex; align-items: center; justify-content: flex-end; gap: 12px; flex: 0 0 auto; }
 .cad-simple-bar .note, .cad-simple-bar .bad { margin: 0; font-size: 13px; }
+.cad-saved-version { background: none; border: 0; padding: 0; font-size: 13px; color: var(--muted); cursor: pointer; text-decoration: underline dotted; }
+.cad-versions { flex: 0 0 auto; border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 10px; margin-bottom: 8px; background: var(--bg); }
+.cad-versions-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+.cad-versions ul { list-style: none; margin: 0; padding: 0; max-height: 200px; overflow: auto; }
+.cad-versions li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 3px 0; font-size: 13px; }
+.cad-versions .note { margin: 4px 0 0; font-size: 12px; }
 .cad-simple-save { flex: 0 0 auto; }
 .cad-simple-canvas { position: relative; flex: 1; min-height: 240px; }
 /* The code panel beside the 3D view, opened by the Code button (founder 2026-12-01). */

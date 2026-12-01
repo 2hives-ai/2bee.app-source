@@ -851,8 +851,8 @@ function useSaved<T>(
   const remove = useCallback(
     async (name: string) => {
       try {
-        await removeItem(collection, name);
-        setNote(`deleted "${name}"`);
+        const versions = await removeItem(collection, name);
+        setNote(`deleted "${name}"${versions ? ` and its ${versions} earlier version${versions === 1 ? '' : 's'}` : ''}`);
         refresh();
       } catch (e) {
         setNote(String(e instanceof Error ? e.message : e));
@@ -1071,7 +1071,10 @@ interface SavedDrawing {
  * lane makes.
  */
 async function writeDrawing(name: string, data: SavedDrawing, now: number): Promise<void> {
-  if (isCadRecord(data)) return saveCadModel({ ...data, name }, now);
+  if (isCadRecord(data)) {
+    await saveCadModel({ ...data, name }, now);
+    return;
+  }
   return saveItem('drawings', name, data, now);
 }
 

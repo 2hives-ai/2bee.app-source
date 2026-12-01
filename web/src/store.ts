@@ -48,7 +48,18 @@ export type Collection =
    * than localStorage for the same reason `drawings` is: an inventory can be
    * thousands of rows, and localStorage fails by THROWING mid-write.
    */
-  | 'inventory';
+  | 'inventory'
+  /**
+   * EARLIER VERSIONS OF A SAVED 2bee.cad MODEL — added 2026-12-01, founder: *"Can the system save the file as a
+   * new version? like "Saved · CNC limit switch bracket (cnc_limit_switch_bracket_z) 6" became just version 6?"*
+   *
+   * The CURRENT version stays in `drawings`, unchanged in shape, so every reader of that list (the CNC tab, Mine,
+   * the picker, the session restore) sees one row per design and needs no change. A save over a name moves the
+   * record that was there into this collection first, in the SAME transaction, so a save no longer destroys the
+   * previous model. Keys are {@link versionKey}; each item is a {@link DrawingVersion}. Nothing here is a drawing
+   * the CNC tab can pick: a version is opened in cad and saved again to become current.
+   */
+  | 'drawing_versions';
 
 export const COLLECTIONS: Collection[] = [
   'machines',
@@ -57,6 +68,7 @@ export const COLLECTIONS: Collection[] = [
   'spoilboards',
   'operations',
   'inventory',
+  'drawing_versions',
 ];
 
 const DB_NAME = '2bee.slicer';
@@ -123,7 +135,11 @@ const DB_NAME = '2bee.slicer';
  * `web/tests/store-schema.test.ts`: it pins this number against the exact
  * `COLLECTIONS` list, so adding a collection fails a test that says why.
  */
-export const DB_VERSION = 3;
+/**
+ * 🔴 BUMPED 3 → 4 ON 2026-12-01 for `drawing_versions`, by the rule the test in `web/tests/store-schema.test.ts`
+ * enforces: this number moves with `COLLECTIONS`. `open()` creates the new store on any database that lacks it.
+ */
+export const DB_VERSION = 4;
 
 export interface SavedItem<T = unknown> {
   /** The user's name for it. Also the key: saving over a name replaces it. */
@@ -140,6 +156,8 @@ let dbp: Promise<IDBDatabase> | null = null;
  * one. Read by {@link schemaNote}; never used to decide anything.
  */
 let schemaOnDisk: number | null = null;
+/** True when THIS build's open performed the last upgrade. */
+let upgradedHere = false;
 
 /**
  * One `indexedDB.open`, wrapped. `version === undefined` opens at whatever is on
@@ -284,6 +302,9 @@ function open(): Promise<IDBDatabase> {
     db.close();
     const upgraded = await request(next);
     schemaOnDisk = upgraded.version;
+    /* This build took it there: a generation above `DB_VERSION` reached by adding THIS build's own collection is
+     * not a newer build's database (bug hunt 2026-12-01: the founder's 4 became 5 and the note would have stayed). */
+    upgradedHere = true;
     return upgraded;
   })().catch((e) => {
     dbp = null;
@@ -306,7 +327,7 @@ function open(): Promise<IDBDatabase> {
  * it on the next render after any store call, which every panel already does.
  */
 export function schemaNote(): string | null {
-  if (schemaOnDisk === null || schemaOnDisk <= DB_VERSION) return null;
+  if (schemaOnDisk === null || schemaOnDisk <= DB_VERSION || upgradedHere) return null;
   return (
     `This browser's local database is at generation ${schemaOnDisk} and this build declares ` +
     `${DB_VERSION} — it was last upgraded by a NEWER build of this app. Everything this build ` +
@@ -322,6 +343,66 @@ export function schemaNote(): string | null {
 export function _resetStoreForTests(): void {
   dbp = null;
   schemaOnDisk = null;
+  upgradedHere = false;
+}
+
+/**
+ * One read-write transaction over several collections. `fn` issues its requests (chained through {@link on}) and
+ * calls `done` with the result; `fail` aborts the transaction, so nothing it wrote is kept.
+ * 🔴 RESOLVES ON THE TRANSACTION'S `complete`, not on a request's success (bug hunt 2026-12-01): a quota error can
+ * arrive at commit, after every request succeeded, and a save that resolved earlier would say "saved" for a
+ * record that was never stored.
+ */
+function inTx<T>(
+  stores: Collection[],
+  fn: (t: IDBTransaction, fail: (e: unknown) => void, done: (v: T) => void) => void
+): Promise<T> {
+  return open().then(
+    (db) =>
+      new Promise<T>((resolve, reject) => {
+        const t = db.transaction(stores, 'readwrite');
+        let settled = false;
+        let have = false;
+        let out: T;
+        const fail = (e: unknown) => {
+          if (settled) return;
+          settled = true;
+          try {
+            t.abort();
+          } catch {
+            /* already finished */
+          }
+          reject(e instanceof Error ? e : new Error(String(e)));
+        };
+        t.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          if (have) resolve(out);
+          else reject(new Error('the store finished without an answer; nothing is known to be saved'));
+        };
+        t.onabort = () => fail(t.error ?? new Error('the store aborted the write; nothing was saved'));
+        t.onerror = () => fail(t.error ?? new Error('the store refused the write; nothing was saved'));
+        try {
+          fn(t, fail, (v) => {
+            out = v;
+            have = true;
+          });
+        } catch (e) {
+          fail(e);
+        }
+      })
+  );
+}
+
+function on<T>(r: IDBRequest, fail: (e: unknown) => void, then: (v: T) => void): void {
+  r.onsuccess = () => {
+    try {
+      then(r.result as T);
+    } catch (e) {
+      fail(e);
+    }
+  };
+  r.onerror = () => fail(r.error);
 }
 
 function tx<T>(c: Collection, mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest): Promise<T> {
@@ -330,7 +411,9 @@ function tx<T>(c: Collection, mode: IDBTransactionMode, fn: (s: IDBObjectStore) 
       new Promise<T>((resolve, reject) => {
         const t = db.transaction(c, mode);
         const req = fn(t.objectStore(c));
-        req.onsuccess = () => resolve(req.result as T);
+        /* Resolved at the transaction's `complete` (see inTx): a write is not saved until it commits. */
+        t.oncomplete = () => resolve(req.result as T);
+        t.onabort = () => reject(t.error ?? req.error ?? new Error('the store aborted; nothing was saved'));
         req.onerror = () => reject(req.error);
       })
   );
@@ -341,6 +424,12 @@ export async function save<T>(c: Collection, name: string, data: T, now: number)
   // An unnamed save is refused rather than stored as "". A blank name would be
   // one shared slot every later save silently overwrote.
   if (!clean) throw new Error('a saved item needs a name');
+  /* A drawing saved over a name keeps the one that was there as a version, whatever either of them is (a DXF
+   * saved in cnc over a 2bee.cad model's name destroyed its current version until 2026-12-01). */
+  if (c === 'drawings') {
+    await putVersioned(clean, data, now);
+    return;
+  }
   await tx<IDBValidKey>(c, 'readwrite', (s) => s.put({ name: clean, saved_at: now, data }));
 }
 
@@ -353,8 +442,11 @@ export async function load<T>(c: Collection, name: string): Promise<SavedItem<T>
   return (await tx<SavedItem<T> | undefined>(c, 'readonly', (s) => s.get(name))) ?? null;
 }
 
-export async function remove(c: Collection, name: string): Promise<void> {
+/** Resolves to how many EARLIER VERSIONS went with it (drawings only; 0 elsewhere), so the caller can say so. */
+export async function remove(c: Collection, name: string): Promise<number> {
+  if (c === 'drawings') return removeDrawing(name);
   await tx<undefined>(c, 'readwrite', (s) => s.delete(name));
+  return 0;
 }
 
 /**
@@ -382,6 +474,37 @@ const STORE_FILE_KIND = '2bee.slicer store';
  * such collection", which are the same thing to anything that iterates its own
  * list of names. That distinction is what {@link importAll} reports on.
  */
+/* 🔴 BYTES IN THE FILE (bug hunt 2026-12-01). `JSON.stringify` writes a Uint8Array — every saved mesh — as
+ * `{"0":..,"1":..}`, so a model came back from a backup with a mesh that was not bytes and read STALE, and the
+ * file was ~14 characters per byte. Bytes are written as `{"__bytes":true,"b64":…}` (the migration snapshot's
+ * shape), and the reader also accepts the old numbered object under a `bytes` key, so old backups import. */
+function b64Of(u: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < u.length; i += 0x8000) bin += String.fromCharCode(...u.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+function bytesReplacer(_k: string, v: unknown): unknown {
+  return v instanceof Uint8Array ? { __bytes: true, b64: b64Of(v) } : v;
+}
+function bytesReviver(k: string, v: unknown): unknown {
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    const o = v as Record<string, unknown>;
+    if (o.__bytes === true && typeof o.b64 === 'string') {
+      const bin = atob(o.b64);
+      const u = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+      return u;
+    }
+    if (k === 'bytes') {
+      const keys = Object.keys(o);
+      if (keys.length && keys.every((x, i) => x === String(i)) && keys.every((x) => Number.isInteger(o[x]) && (o[x] as number) >= 0 && (o[x] as number) < 256)) {
+        return Uint8Array.from(keys.map((x) => o[x] as number));
+      }
+    }
+  }
+  return v;
+}
+
 export async function exportAll(): Promise<string> {
   const out: Record<string, SavedItem[]> = {};
   for (const c of COLLECTIONS) out[c] = await list(c);
@@ -401,7 +524,7 @@ export async function exportAll(): Promise<string> {
         'Keep this file rather than re-exporting from an older build.',
       ...out,
     },
-    null,
+    bytesReplacer,
     2
   );
 }
@@ -418,6 +541,11 @@ export interface ImportReport {
   skipped: { collection: string; items: number }[];
   /** Set when the file was written by a schema this build does not know. */
   versionNote: string | null;
+  /**
+   * Earlier versions in the file that were NOT taken: malformed, or this browser already holds a different version
+   * under the same number (a local version is never overwritten by an import). Named, never silent.
+   */
+  notTaken: string[];
 }
 
 /**
@@ -440,17 +568,36 @@ export interface ImportReport {
  * gap is stated, not that the file is rejected.
  */
 export async function importAll(text: string, now: number): Promise<ImportReport> {
-  const parsed = JSON.parse(text);
+  const parsed = JSON.parse(text, bytesReviver);
   if (parsed?.kind !== STORE_FILE_KIND) {
     throw new Error('not a 2bee.slicer store file');
   }
   let added = 0;
   const replaced: string[] = [];
+  const notTaken: string[] = [];
   const known = new Set<string>(COLLECTIONS);
 
   for (const c of COLLECTIONS) {
     for (const item of (parsed[c] ?? []) as SavedItem[]) {
       if (!item?.name) continue;
+      if (c === 'drawing_versions') {
+        /* An earlier version goes in only as itself: well-formed, keyed by its own name and number, and not over a
+         * version this browser already has. A drawing in the file goes through `save`, which keeps the local one as
+         * a version, so an import never destroys a model either. */
+        const v = item.data as Partial<DrawingVersion> | undefined;
+        const ok = !!v && typeof v.of === 'string' && Number.isInteger(v.rev) && (v.rev as number) > 0 && item.name === versionKey(v.of, v.rev as number);
+        if (!ok) {
+          notTaken.push(`${item.name} (malformed)`);
+          continue;
+        }
+        if (await load(c, item.name)) {
+          notTaken.push(`${item.name} (this browser already has a version ${v!.rev} of "${v!.of}")`);
+          continue;
+        }
+        added++;
+        await tx<IDBValidKey>(c, 'readwrite', (s) => s.put({ name: item.name, saved_at: item.saved_at ?? now, data: item.data }));
+        continue;
+      }
       if (await load(c, item.name)) replaced.push(`${c}/${item.name}`);
       else added++;
       await save(c, item.name, item.data, item.saved_at ?? now);
@@ -478,7 +625,7 @@ export async function importAll(text: string, now: number): Promise<ImportReport
             `check the values that came back rather than assuming them.`)
       : null;
 
-  return { added, replaced, skipped, versionNote };
+  return { added, replaced, skipped, versionNote, notTaken };
 }
 
 /* ===========================================================================
@@ -1693,13 +1840,12 @@ export function clearSession(): string | null {
  * one is a bug in the builder or a hand-edited object, and both are things that
  * should stop here.
  *
- * ⚠ Saving over an existing name REPLACES it, exactly as `save()` does for every
- * other collection. That is deliberate and is the founder's expectation for the
- * other object types; what the CALLER owes the user is telling them the name is
- * taken BEFORE they press it. `CadTab` does that; this function will not
- * second-guess a name the user confirmed.
+ * Saving over an existing name makes a NEW VERSION (since 2026-12-01): the record that was there is moved into
+ * `drawing_versions` under its number, in the same transaction, and the new one is current with the next number.
+ * An unchanged model saved again keeps its number and archives nothing. Other collections still replace on save.
+ * The CALLER still tells the user the name is taken before they press it, and which version this will be.
  */
-export async function saveCadModel(rec: SavedCadDrawing, now: number): Promise<void> {
+export async function saveCadModel(rec: SavedCadDrawing, now: number): Promise<SaveVersionResult> {
   const v = verifyCadRecord(rec);
   if (v.status !== 'ok') {
     throw new Error(
@@ -1707,10 +1853,183 @@ export async function saveCadModel(rec: SavedCadDrawing, now: number): Promise<v
         'source is one the CNC tab would cut without knowing what it is.'
     );
   }
-  await save<SavedCadDrawing>('drawings', rec.name, rec, now);
-  // Notify other hooks (like the drawing picker) that the collection changed.
-  // The `useSaved` hook refreshes on mount but not on cross-component writes.
+  const name = rec.name.trim();
+  if (!name) throw new Error('a saved item needs a name');
+  const out = await putVersioned(name, rec, now, (prev) => isCadRecord(prev) && sameModel(prev, rec));
   window.dispatchEvent(new CustomEvent('store-changed', { detail: { collection: 'drawings' } }));
+  return out;
+}
+
+/* ===========================================================================
+ * VERSIONS of a saved 2bee.cad model (founder 2026-12-01)
+ * ===========================================================================
+ *
+ * The current version is the row in `drawings` (its number in `rev`, absent ⇒ 1 for a record saved before
+ * versions existed). Every earlier one is an item in `drawing_versions`. A save over a name archives what was
+ * there and writes the new one in ONE transaction, so a failure leaves the old record current and nothing lost.
+ *
+ * ⚠ BROWSER-LOCAL, like everything in this file. Clearing site data deletes every version. Not a server copy.
+ */
+
+/**
+ * Write `data` as the current version of drawing `name`, in ONE transaction: the record that was there (any
+ * kind: a 2bee.cad model or a drawing file) goes into `drawing_versions` under its number, and `data` is stored
+ * with the next one. `unchanged(prev)` true ⇒ nothing is archived and the number stays. The `rev` field of
+ * `data` is always replaced, so an imported or hand-made record cannot bring its own number.
+ */
+async function putVersioned(name: string, data: unknown, now: number, unchanged?: (prev: unknown) => boolean): Promise<SaveVersionResult> {
+  return inTx<SaveVersionResult>(['drawings', 'drawing_versions'], (t, fail, done) => {
+    const d = t.objectStore('drawings');
+    const vs = t.objectStore('drawing_versions');
+    const withRev = (rev: number) => (data && typeof data === 'object' ? { ...(data as object), name, rev } : data);
+    on<SavedItem | undefined>(d.get(name), fail, (prev) => {
+      on<SavedItem<DrawingVersion>[]>(vs.getAll(), fail, (all) => {
+        const maxArchived = all.reduce((m, it) => (it.data?.of === name && Number.isInteger(it.data.rev) ? Math.max(m, it.data.rev) : m), 0);
+        if (prev && unchanged?.(prev.data)) {
+          const r = revOf(prev.data, maxArchived);
+          on(d.put({ name, saved_at: now, data: withRev(r) }), fail, () => done({ rev: r, archived: null }));
+          return;
+        }
+        let rev = maxArchived + 1;
+        let archived: number | null = null;
+        if (prev) {
+          const pr = revOf(prev.data, maxArchived);
+          archived = pr > maxArchived ? pr : maxArchived + 1;
+          rev = archived + 1;
+          vs.put({ name: versionKey(name, archived), saved_at: prev.saved_at, data: { of: name, rev: archived, record: prev.data } });
+        }
+        on(d.put({ name, saved_at: now, data: withRev(rev) }), fail, () => done({ rev, archived }));
+      });
+    });
+  });
+}
+
+/** What `saveCadModel` did. `archived`: the number the replaced record was kept under, `null` when nothing was. */
+export interface SaveVersionResult {
+  rev: number;
+  archived: number | null;
+}
+
+/** One earlier version, as stored in `drawing_versions`. `record` is the `drawings` data exactly as it was. */
+export interface DrawingVersion {
+  of: string;
+  rev: number;
+  record: unknown;
+}
+
+/** `Bracket · v3`. Unique: the split is at the LAST ` · v`, and digits never contain one. */
+export function versionKey(of: string, rev: number): string {
+  return `${of} · v${rev}`;
+}
+
+/** The version number a `drawings` record carries. A record from before versions is 1 above anything archived. */
+export function revOf(data: unknown, maxArchived = 0): number {
+  const r = (data as { rev?: unknown } | null)?.rev;
+  return typeof r === 'number' && Number.isInteger(r) && r > 0 ? r : maxArchived + 1;
+}
+
+function sameModel(a: SavedCadDrawing, b: SavedCadDrawing): boolean {
+  return (
+    a.cad.source_checksum === b.cad.source_checksum &&
+    a.cad.stl_checksum === b.cad.stl_checksum &&
+    (a.cad.path ?? '') === (b.cad.path ?? '') &&
+    JSON.stringify(a.cad.files ?? {}) === JSON.stringify(b.cad.files ?? {})
+  );
+}
+
+/** One version for the list: the current one has `current: true`. */
+export interface VersionRow {
+  rev: number;
+  saved_at: number;
+  current: boolean;
+  record: unknown;
+}
+
+/** Every version of `name`, newest first. Empty when no drawing and no version has that name. */
+export async function listDrawingVersions(name: string): Promise<VersionRow[]> {
+  const [cur, all] = await Promise.all([load<unknown>('drawings', name), list<DrawingVersion>('drawing_versions')]);
+  const old = all.filter((it) => it.data?.of === name);
+  const maxArchived = old.reduce((m, it) => Math.max(m, it.data.rev), 0);
+  const rows: VersionRow[] = old.map((it) => ({ rev: it.data.rev, saved_at: it.saved_at, current: false, record: it.data.record }));
+  if (cur) rows.push({ rev: revOf(cur.data, maxArchived), saved_at: cur.saved_at, current: true, record: cur.data });
+  return rows.sort((a, b) => b.rev - a.rev);
+}
+
+/** The current version number of a saved drawing, or `null` when there is none of that name. */
+export async function drawingRev(name: string): Promise<number | null> {
+  const rows = await listDrawingVersions(name);
+  return rows.find((r) => r.current)?.rev ?? null;
+}
+
+/** A drawing and every version of it, in one transaction. */
+async function removeDrawing(name: string): Promise<number> {
+  return inTx<number>(['drawings', 'drawing_versions'], (t, fail, done) => {
+    const vs = t.objectStore('drawing_versions');
+    on<SavedItem<DrawingVersion>[]>(vs.getAll(), fail, (all) => {
+      let n = 0;
+      for (const it of all) if (it.data?.of === name) (vs.delete(it.name), n++);
+      on(t.objectStore('drawings').delete(name), fail, () => done(n));
+    });
+  });
+}
+
+/**
+ * Merge saved copies of one design into versions of ONE name (founder 2026-12-01: *"merge the old copies"*).
+ *
+ * `names` are the drawings to merge, `into` the name they become versions of (normally the base name, which may be
+ * one of `names`). Every copy and every version each copy already had becomes a version of `into`, numbered 1..k
+ * in the order they were SAVED; the newest is the current record. The other names are removed. All in one
+ * transaction: on any failure nothing has moved.
+ *
+ * 🔴 REFUSES a name that is not a 2bee.cad model, or that is missing. Folding a drawing file into a model's
+ * history, or merging a list read before another tab changed it, is not what the person confirmed.
+ */
+export async function mergeDrawingCopies(into: string, names: string[]): Promise<{ rev: number; merged: number }> {
+  const target = into.trim();
+  if (!target || names.length < 2) throw new Error('a merge needs a name and at least two saved copies');
+  const out = await inTx<{ rev: number; merged: number }>(['drawings', 'drawing_versions'], (t, fail, done) => {
+    const d = t.objectStore('drawings');
+    const vs = t.objectStore('drawing_versions');
+    on<SavedItem[]>(d.getAll(), fail, (rows) => {
+      on<SavedItem<DrawingVersion>[]>(vs.getAll(), fail, (all) => {
+        const byName = new Map(rows.map((r) => [r.name, r]));
+        const entries: { saved_at: number; order: number; record: SavedCadDrawing }[] = [];
+        const oldKeys: string[] = [];
+        for (const [i, n] of names.entries()) {
+          const cur = byName.get(n);
+          if (!cur) return fail(new Error(`"${n}" is no longer saved; nothing was merged. Reload the list and try again.`));
+          if (!isCadRecord(cur.data)) return fail(new Error(`"${n}" is not a 2bee.cad model; nothing was merged.`));
+          for (const it of all) {
+            if (it.data?.of !== n) continue;
+            /* A version that is a drawing file (saved in cnc under this name) would be deleted below and never
+             * written back: refuse rather than lose it (bug hunt 2026-12-01). */
+            if (!isCadRecord(it.data.record)) {
+              return fail(new Error(`"${n}" has an earlier version that is a drawing file, not a 2bee.cad model; nothing was merged.`));
+            }
+            oldKeys.push(it.name);
+            entries.push({ saved_at: it.saved_at, order: i * 1e6 + it.data.rev, record: it.data.record });
+          }
+          entries.push({ saved_at: cur.saved_at, order: i * 1e6 + 999999, record: cur.data });
+        }
+        /* The target's own older versions are rewritten too, even when it is not one of `names`. */
+        if (!names.includes(target)) {
+          if (byName.has(target)) return fail(new Error(`"${target}" is saved and is not one of the copies; nothing was merged.`));
+          for (const it of all) if (it.data?.of === target) return fail(new Error(`"${target}" already has versions; nothing was merged.`));
+        }
+        entries.sort((a, b) => a.saved_at - b.saved_at || a.order - b.order);
+        for (const k of oldKeys) vs.delete(k);
+        for (const n of names) if (n !== target) d.delete(n);
+        entries.forEach((e, i) => {
+          const rev = i + 1;
+          const record = { ...e.record, name: target, rev };
+          if (rev < entries.length) vs.put({ name: versionKey(target, rev), saved_at: e.saved_at, data: { of: target, rev, record } });
+          else on(d.put({ name: target, saved_at: e.saved_at, data: record }), fail, () => done({ rev, merged: names.length }));
+        });
+      });
+    });
+  });
+  window.dispatchEvent(new CustomEvent('store-changed', { detail: { collection: 'drawings' } }));
+  return out;
 }
 
 /**

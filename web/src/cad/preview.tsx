@@ -35,6 +35,8 @@ import { pickLeaf, type MeshLeaf } from './mesh';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { dragMode } from '../view3d/mouse';
+import { disposeGrid10, makeGrid10, paintGrid10, snapOut } from '../view3d/grid10';
+import { Grid10Note } from '../view3d/Grid10Note';
 import type { MeshPart, MeshResult } from './mesh';
 import {
   AXES,
@@ -1906,7 +1908,7 @@ export function CadPreview({
     const flatMats: THREE.MeshStandardMaterial[] = [];
     const wireMats: THREE.LineBasicMaterial[] = [];
     let groundMat: THREE.MeshStandardMaterial | null = null;
-    let grid: THREE.GridHelper | null = null;
+    let grid: THREE.Group | null = null;
 
     if (has) {
       // Ground, one span below the model, purely to receive the shadow. It is
@@ -1919,14 +1921,19 @@ export function CadPreview({
       ground.name = 'ground';
       scene.add(ground);
 
-      grid = new THREE.GridHelper(span * 6, 24);
-      grid.rotation.x = Math.PI / 2;
-      grid.position.set(centre.x, centre.y, min.z - span * 0.079);
+      /* 10 mm squares (founder 2026-12-01, `view3d/grid10.ts`), over the same
+       * span-x-6 floor as the ground. Lines sit on whole multiples of 10 mm of
+       * the MODEL's own X and Y (the grid is not moved in XY), so one runs
+       * through the origin cross. It was 24 divisions of span x 6, i.e. a cell
+       * size that changed with every model. Colours are set by `applyPalette`. */
+      grid = makeGrid10(
+        snapOut({ x0: centre.x - span * 3, y0: centre.y - span * 3, x1: centre.x + span * 3, y1: centre.y + span * 3 }),
+        0x808080,
+        0x808080,
+      );
+      grid.position.set(0, 0, min.z - span * 0.079);
       scene.add(grid);
-      kit.current.dispose.push(() => {
-        grid?.geometry.dispose();
-        (grid?.material as THREE.Material | undefined)?.dispose();
-      });
+      kit.current.dispose.push(() => disposeGrid10(grid));
 
       // Frame the shadow camera on the model. Left at its default it covers a
       // 10mm box, so anything bigger casts no shadow at all — a low-poly look
@@ -2014,19 +2021,9 @@ export function CadPreview({
 
       scene.background = bg;
       if (groundMat) groundMat.color = panel.clone().lerp(bg, 0.5);
-      if (grid) {
-        // GridHelper bakes its colours into a vertex attribute at construction,
-        // so it is rebuilt rather than tinted.
-        const old = grid;
-        const ng = new THREE.GridHelper(span * 6, 24, line, line.clone().lerp(panel, 0.5));
-        ng.rotation.copy(old.rotation);
-        ng.position.copy(old.position);
-        scene.remove(old);
-        scene.add(ng);
-        old.geometry.dispose();
-        (old.material as THREE.Material).dispose();
-        grid = ng;
-      }
+      // The grid's colours are materials, so a theme change tints them in place.
+      // The 10 mm lines are fainter than the 100 mm ones: there are ten times as many.
+      if (grid) paintGrid10(grid, line, line.clone().lerp(panel, 0.6));
       // A trustworthy solid is brand amber pulled toward the surface it sits on.
       for (const m of solidMats) m.color = accent.clone().lerp(panel, 0.35);
       // An unsound one is the status-error colour, undiluted. It is meant to be
@@ -2443,6 +2440,12 @@ export function CadPreview({
           pointerEvents: 'none',
         }}
       >
+        {/* The words for the 10 mm floor grid (founder 2026-12-01), at the left
+            end of the strip, away from the bar. Only when the grid is drawn:
+            a renderer, and something to stand the grid under. */}
+        {gl?.ok && result.parts.some((p) => p.positions.length > 0) ? (
+          <Grid10Note testid="cad-grid10-note" style={{ marginRight: 'auto', alignSelf: 'flex-end' }} />
+        ) : null}
         {/* 🔴 NO DEAD CONTROLS IN THE DEGRADED STATE. With no renderer there is
             no orbit, no pan, no zoom and nothing for `Fit` to fit — `refit` is
             never assigned, so the button would render, look live, and do NOTHING

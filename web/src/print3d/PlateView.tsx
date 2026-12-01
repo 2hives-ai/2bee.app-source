@@ -19,6 +19,8 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { dragMode, noContextMenu, panTarget, type DragMode } from '../view3d/mouse';
+import { disposeGrid10, makeGrid10 } from '../view3d/grid10';
+import { GRID10_CORNER, Grid10Note } from '../view3d/Grid10Note';
 import * as THREE from 'three';
 import type { Placement } from './model';
 import { KIND_COLOR, PATH_KINDS, type PathKind, type Toolpath } from './gcodePath';
@@ -222,6 +224,8 @@ export function PlateView({ area, extruderAreas = null, parts, selected, onPick,
   pickRef.current = onPick;
   const geoCache = useRef(new Map<Float32Array, THREE.BufferGeometry>());
   const pathObjs = useRef<PathObj[]>([]);
+  /* False when no renderer could be made: then there is no grid, and no words about one. */
+  const [glOk, setGlOk] = useState(true);
 
   useEffect(() => {
     const el = host.current;
@@ -231,6 +235,7 @@ export function PlateView({ area, extruderAreas = null, parts, selected, onPick,
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     } catch {
       el.textContent = 'This browser has no WebGL, so the 3D plate view is not available. Slicing and upload still work.';
+      setGlOk(false);
       return;
     }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -369,6 +374,7 @@ export function PlateView({ area, extruderAreas = null, parts, selected, onPick,
   useEffect(() => {
     const k = kit.current;
     if (!k) return;
+    for (const c of k.plate.children) if (c.name === 'grid10') disposeGrid10(c);
     k.plate.clear();
     const pts = areaKey.split(';').map((s) => s.trim().split('x').map(Number));
     const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
@@ -378,9 +384,10 @@ export function PlateView({ area, extruderAreas = null, parts, selected, onPick,
       new THREE.MeshStandardMaterial({ color: cssColor('--color-bg-deep', '#1b2a20'), roughness: 0.9 }),
     );
     slab.position.set(x0 + w / 2, y0 + d / 2, -1.05);
-    const grid = new THREE.GridHelper(Math.max(w, d), 16, new THREE.Color(cssColor('--color-border', '#3a5c4a')), new THREE.Color(cssColor('--color-border-subtle', '#2a4a3a')));
-    grid.rotation.x = Math.PI / 2;
-    grid.position.set(x0 + w / 2, y0 + d / 2, 0.02);
+    /* 10 mm squares on the plate (founder 2026-12-01, `view3d/grid10.ts`), on whole multiples of 10 mm of the
+     * printer's own X/Y and stopping at the plate's edge. It was 16 divisions of the plate (16 mm on a 256 mm bed). */
+    const grid = makeGrid10({ x0, y0, x1: x0 + w, y1: y0 + d }, cssColor('--color-border', '#3a5c4a'), cssColor('--color-border-subtle', '#2a4a3a'));
+    grid.position.set(0, 0, 0.02);
     const edge = new THREE.LineLoop(
       new THREE.BufferGeometry().setFromPoints(pts.map((p) => new THREE.Vector3(p[0], p[1], 0.05))),
       new THREE.LineBasicMaterial({ color: cssColor('--color-amber', '#f5a623') }),
@@ -500,6 +507,8 @@ export function PlateView({ area, extruderAreas = null, parts, selected, onPick,
   return (
     <div className="p3d-view-host" data-testid="p3d-view" title="Drag to orbit · wheel to zoom · click a part to select it">
       <div ref={host} className="p3d-view-canvas" />
+      {/* Lifted in the sliced view, where Print3dTab's layer bar runs along the bottom. */}
+      {glOk && <Grid10Note testid="p3d-grid10-note" style={{ ...GRID10_CORNER, bottom: show === 'sliced' && toolpath ? 64 : 8 }} />}
     </div>
   );
 }

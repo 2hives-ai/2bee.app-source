@@ -28,7 +28,7 @@ import { createHash, randomBytes, X509Certificate } from 'node:crypto';
 import {
   buildGcode3mf, remoteName, ENTRY_NAMES, FTP_VERBS, FtpsClient, parseArgs, resolveAccessCode, isLanIp, tlsOptionsFor,
   uploadToPrinter, MQTT_COMMANDS, MqttClient, startCommand, fanCommand, fansFromReport, gcodeMeta, hmsFromReport, stageFromReport, statusFromReport, STAGES, hmsCode, splitJpegs, slotsFromReport, trayColor, gcodeFilamentTypes,
-  Camera,
+  Camera, onlineHmsTexts, setOnlineHms, loadOnlineHms, HMS_ONLINE_URL,
 } from './bridge.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -173,7 +173,8 @@ function fakePrinter({ epsv = true, lieSize = false, requireReuse = true } = {})
 
 function start(args = [], env = {}) {
   const proc = spawn(process.execPath, [BRIDGE, '--port', '0', ...args], {
-    env: { ...process.env, PRINTER_BRIDGE_TOKEN: TOKEN, X2D_ACCESS_CODE: CODE, ...env },
+    // No network from a test: the spawned bridge would fetch Bambu's online HMS table at start (loadOnlineHms).
+    env: { ...process.env, PRINTER_BRIDGE_TOKEN: TOKEN, X2D_ACCESS_CODE: CODE, PRINTER_BRIDGE_NO_ONLINE_HMS: '1', ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let out = '';
@@ -674,7 +675,20 @@ test('MQTT side: set_airduct, print_speed, skip_objects only in their one shape 
 
 test('status texts: HMS from Bambu\'s X2D table, stage names, print_error text; unknown stays a code', () => {
   // The X2D's live hms item on 2026-11-13: Bambu's table has this code with an empty text.
-  assert.deepEqual(hmsFromReport({ hms: [{ attr: 83887616, code: 131184 }] }), [{ code: '0500-0600-0002-0070', level: 'serious', text: null }]);
+  const [live] = hmsFromReport({ hms: [{ attr: 83887616, code: 131184 }] });
+  assert.deepEqual({ ...live, hint: undefined }, { code: '0500-0600-0002-0070', level: 'serious', text: null, hint: undefined });
+  // Founder 2026-12-01 "do the HMS code fallback too": no text, so a labelled hint from its group, never a `text`.
+  assert.equal(live.hint.from, 'group');
+  assert.match(live.hint.text, /^Not in Bambu's table\. The \d+ other codes in group 0500-0600 say things like: “The Toolhead Camera/);
+  // The same code at another level: 0500-0200-0003-000A (common, live 2026-12-01) is 0500-0200-0002-000A (serious) in the table.
+  const [net] = hmsFromReport({ hms: [{ attr: 0x05000200, code: 0x0003000a }] });
+  assert.equal(net.text, null);
+  assert.equal(net.hint.from, 'other-level');
+  assert.match(net.hint.text, /serious level \(0500-0200-0002-000A\) as: Network anomaly detected/);
+  // Only the module is known.
+  assert.deepEqual(hmsFromReport({ hms: [{ attr: 0x0703ffff, code: 0x00020001 }] })[0].hint, { from: 'module', text: "Not in Bambu's table. It comes from the AMS D (module 0703)." });
+  // Nothing known: no hint at all, rather than a guess.
+  assert.equal(hmsFromReport({ hms: [{ attr: 0x99990000, code: 0x00010001 }] })[0].hint, null);
   const [h] = hmsFromReport({ hms: [{ attr: 0x07032200, code: 0x00020026 }] });
   assert.equal(h.code, '0703-2200-0002-0026');
   assert.match(h.text, /AMS D slot 3 assist motor overloaded/);
@@ -1477,4 +1491,63 @@ test('camera: when the live view port is closed the failure SAYS so (measured on
     assert.ok(r.status >= 500, r.text);
     assert.doesNotMatch(r.json.error.message, /is closed/);
   } finally { await b2.stop(); open.close(); }
+});
+
+/* Legal ruling 2026-12-01: Bambu's online HMS texts are RUN-TIME ONLY: fetched, cached outside the repository,
+ * overlaid in memory, Studio table as the fallback. Never in git. */
+const online = (hms, error = [{ ecode: '0300400A', intro: 'err text' }], ver = 202611242216) => ({
+  result: 0, ver, data: { device_hms: { ver, en: hms }, device_error: { ver, en: error } },
+});
+
+test('online HMS: empty texts are dropped, keys upper-cased, a table with no texts is refused', () => {
+  const t = onlineHmsTexts(online([{ ecode: '0300960000030001', intro: ' New door text. ' }, { ecode: '0500060000020070', intro: '' }, { ecode: 'abc', intro: 'x' }]));
+  assert.deepEqual(t.hms, { '0300960000030001': 'New door text.', ABC: 'x' });
+  assert.equal(t.ver, 202611242216);
+  assert.throws(() => onlineHmsTexts(online([{ ecode: '05000600', intro: '' }])), /no texts/);
+  assert.throws(() => onlineHmsTexts({ data: {} }), /no data\.device_hms\.en/);
+});
+
+test('online HMS overlays the Studio table in memory; an empty online text never hides a Studio one', () => {
+  try {
+    const studioDoor = hmsFromReport({ hms: [{ attr: 0x03009600, code: 0x00030001 }] })[0].text;
+    assert.equal(studioDoor, 'The front door is open.');
+    setOnlineHms(onlineHmsTexts(online([
+      { ecode: '0300960000030001', intro: 'Front door open (online).' },
+      { ecode: '03001D000001000A', intro: 'Extruder motor overload detected.' },
+      { ecode: '0300960000010001', intro: '' },
+    ])));
+    assert.equal(hmsFromReport({ hms: [{ attr: 0x03009600, code: 0x00030001 }] })[0].text, 'Front door open (online).');
+    assert.equal(hmsFromReport({ hms: [{ attr: 0x03001d00, code: 0x0001000a }] })[0].text, 'Extruder motor overload detected.');
+    assert.match(hmsFromReport({ hms: [{ attr: 0x03009600, code: 0x00010001 }] })[0].text, /front door seems to be open/);
+    setOnlineHms(null);
+    assert.equal(hmsFromReport({ hms: [{ attr: 0x03009600, code: 0x00030001 }] })[0].text, studioDoor);
+  } finally {
+    setOnlineHms(null);
+  }
+});
+
+test('online HMS load: fetched and cached; a failed fetch uses the cache; no cache leaves the Studio table', async () => {
+  const dir = mkdtempSync(join(os.tmpdir(), 'hms-cache-'));
+  const body = JSON.stringify(online([{ ecode: '0300960000030001', intro: 'Door (fetched).' }]));
+  const ok = async (url) => {
+    assert.equal(url, HMS_ONLINE_URL);
+    return { ok: true, status: 200, text: async () => body };
+  };
+  const down = async () => { throw new Error('offline'); };
+  try {
+    assert.match(await loadOnlineHms({ fetchImpl: ok, cacheDir: dir }), /online table 202611242216 \(fetched, cached/);
+    assert.equal(readFileSync(join(dir, 'hms_en_20P.online.json'), 'utf8'), body);
+    setOnlineHms(null);
+    assert.match(await loadOnlineHms({ fetchImpl: down, cacheDir: dir }), /from the cache \(fetch failed: offline\)/);
+    assert.equal(hmsFromReport({ hms: [{ attr: 0x03009600, code: 0x00030001 }] })[0].text, 'Door (fetched).');
+    const empty = mkdtempSync(join(os.tmpdir(), 'hms-cache-'));
+    assert.match(await loadOnlineHms({ fetchImpl: down, cacheDir: empty }), /Studio table 202511162200 only \(online fetch failed: offline; no cache\)/);
+    assert.equal(hmsFromReport({ hms: [{ attr: 0x03009600, code: 0x00030001 }] })[0].text, 'The front door is open.');
+    // A server answer that is not the table: refused, cache untouched.
+    const bad = async () => ({ ok: true, status: 200, text: async () => '{"result":1}' });
+    assert.match(await loadOnlineHms({ fetchImpl: bad, cacheDir: dir }), /from the cache \(fetch failed: no data\.device_hms\.en list\)/);
+    assert.equal(readFileSync(join(dir, 'hms_en_20P.online.json'), 'utf8'), body);
+  } finally {
+    setOnlineHms(null);
+  }
 });

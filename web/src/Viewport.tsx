@@ -8,6 +8,8 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { dragMode } from './view3d/mouse';
+import { GRID10_CORNER, Grid10Note } from './view3d/Grid10Note';
+import { disposeGrid10, makeGrid10, paintGrid10 } from './view3d/grid10';
 import {
   decodeLoadedMesh,
   decodeStockSurface,
@@ -5099,31 +5101,24 @@ export function Viewport(props: ViewportProps) {
       cam.updateProjectionMatrix();
     }
 
-    // GridHelper bakes its two colours into a vertex-colour attribute at
-    // construction, so a repaint means a rebuild rather than a material tweak.
-    // The disposer reads the LIVE `grid`, so whichever one is current when the
-    // scene is next torn down is the one that gets freed.
-    let grid: THREE.GridHelper | null = null;
-    state.current.dispose.push(() => {
-      grid?.geometry.dispose();
-      (grid?.material as THREE.Material | undefined)?.dispose();
-    });
-    const buildGrid = (major: THREE.Color, minor: THREE.Color) => {
-      if (grid) scene.remove(grid);
-      const old = grid;
-      grid = new THREE.GridHelper(Math.max(tx, ty), Math.round(Math.max(tx, ty) / 100), major, minor);
-      grid.rotation.x = Math.PI / 2;
-      grid.position.set(tx / 2, ty / 2, -sz - 1.5);
-      // Named so it hides WITH the reach outline — it is the same fact drawn
-      // twice, a ruled version of the limits. It is rebuilt on a theme change,
-      // and a rebuild resets `visible` to true, so the new one is given the
-      // current state rather than reappearing under a switched-off layer.
-      grid.name = 'travel-grid';
-      grid.visible = visRef.current.travel !== false;
-      scene.add(grid);
-      old?.geometry.dispose();
-      (old?.material as THREE.Material | undefined)?.dispose();
-    };
+    // 10 mm squares over the travel (founder 2026-12-01: "make the grid
+    // 10mmx10mm"; `view3d/grid10.ts`). It was a square of max(tx, ty) with
+    // 100 mm cells, centred on the bed, so it also overhung the short axis.
+    // Now the lines sit on whole multiples of 10 mm of MACHINE X/Y, from 0 to
+    // the travel and no further: a ruled version of the limits. Every 100 mm
+    // line is the stronger colour.
+    //
+    // Built once per scene; a theme change only tints its materials, so the
+    // layer's `visible` is never reset by a repaint.
+    const grid = makeGrid10({ x0: 0, y0: 0, x1: tx, y1: ty }, 0x808080, 0x808080);
+    grid.position.set(0, 0, -sz - 1.5);
+    // Named so it hides WITH the reach outline — it is the same fact drawn
+    // twice, a ruled version of the limits.
+    grid.name = 'travel-grid';
+    grid.visible = visRef.current.travel !== false;
+    scene.add(grid);
+    state.current.dispose.push(() => disposeGrid10(grid));
+    const buildGrid = (major: THREE.Color, minor: THREE.Color) => paintGrid10(grid, major, minor);
 
     // Stock. Z = 0 is the top face, so the block hangs below.
     const stockGeo = track(new THREE.BoxGeometry(sx, sy, sz));
@@ -6632,7 +6627,7 @@ export function Viewport(props: ViewportProps) {
        * theme's own warn token, and it is called out here so a later style pass
        * does not quietly trade it for a tint that reads as decoration. */
       for (const m of bareMats) m.color = token('var(--warn)');
-      buildGrid(line, line.clone().lerp(panel, 0.45));
+      buildGrid(line, line.clone().lerp(panel, 0.6));
       // The sheet is amber pulled toward the surface it sits on; its edge is
       // the same amber pulled toward the TEXT colour — near-white in dark and
       // near-black in light — so the outline always moves AWAY from the fill in
@@ -7230,6 +7225,10 @@ export function Viewport(props: ViewportProps) {
         </div>
       )}
       </div>
+
+      {/* The words for the 10 mm floor grid (founder 2026-12-01). They hide with
+          the grid, which hides with the travel layer. */}
+      {visible.travel !== false && <Grid10Note testid="viewport-grid10-note" style={GRID10_CORNER} />}
 
       {hover && (
         <div

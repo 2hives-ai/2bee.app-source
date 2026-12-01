@@ -85,10 +85,20 @@ answer is the value the printer reports **after** the command, or 504. Shapes ar
 | `/v1/skip {ids, confirm:"skip"}` | `skip_objects {obj_list}` | 400 without the confirm · 409 when no print, when the running file was not uploaded by this bridge run, for an id the file does not name, and for a skip that leaves no object (that is Stop) |
 
 Read only, in `/v1/status`:
-- `hms`: the printer's HMS messages with Bambu's text, from `hms_en_20P.json.gz` here: Bambu
-  Studio `resources/hms/hms_en_20P.json` (AGPL-3.0, table version 202511162200), 20P = the X2D's
-  serial prefix. A code Bambu's table does not describe is shown as a code, `text: null`.
-  ⚠ The X2D reports one such code right now (`0500-0600-0002-0070`, empty in Bambu's own table).
+- `hms`: the printer's HMS messages with Bambu's text. The COMMITTED table is `hms_en_20P.json.gz`
+  here, Bambu Studio `resources/hms/hms_en_20P.json` ONLY (AGPL-3.0, table 202511162200, still the
+  version on master 2026-12-01), rebuilt by `node build-hms-table.mjs`. 20P = the X2D's serial prefix.
+  🔴 Bambu's newer ONLINE table (the one Studio downloads at run time; 202611242216 on 2026-12-01) is
+  RUN-TIME ONLY, by legal ruling 2026-12-01: its texts carry no licence and never go into git, the
+  web bundle or a release. At start and once a day the bridge fetches it (`loadOnlineHms`), caches it
+  in `~/.cache/2bee-printer-bridge/` (outside the repository), and overlays its non-empty texts in
+  memory; a failed fetch uses that cache, then the Studio table. The start log says which answered.
+  `PRINTER_BRIDGE_NO_ONLINE_HMS=1` turns the fetch off (the tests set it).
+  A code no table describes has `text: null` and a `hint` (`hmsHint`): Bambu's text for the same
+  code at another level, else what the other codes in its group say, else its module; each labelled
+  "Not in Bambu's table", or `null` when nothing is known.
+  ⚠ The X2D reports two such codes (`0500-0600-0002-0070`, `0500-0200-0003-000A`, both empty in both
+  of Bambu's tables as of 2026-12-01).
 - `errorText`: `print_error` from the same file's `device_error` table.
 - `stage`: `stg_cur` named from Bambu Studio's `get_stage_string` (0-77); 255 = none.
 - `speed`, `fanModeId`, `fanModes`, `skipped` (`s_obj`), and `objects` of the running file when

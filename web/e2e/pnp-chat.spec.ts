@@ -135,9 +135,11 @@ test('pnp chat view: pick a board, see it in 3D, plan it; the chat is checked an
   await expect(page.getByTestId('pnp-hover-card')).toHaveCount(0);
 
   // No notes on the canvas (founder: "remove the comments from the 3d"): the
-  // only text inside the view is the controls (and the hover card, now gone).
+  // only text inside the view is the controls (and the hover card, now gone),
+  // plus the 10 mm grid's label (founder 2026-12-01: "In all 3d canvas show 10mm",
+  // and asked about PnP: "pnp : yes").
   const canvasText = (await view.innerText()).replace(/\s+/g, ' ').trim();
-  expect(canvasText).toBe('Fit board Fit machine Top Bottom Iso Flip board');
+  expect(canvasText).toBe('Fit board Fit machine Top Bottom Iso Flip board 10 mm grid');
 
   // Parts must not flicker in and out as the view turns (founder: "when I rotate
   // the pcb the components are disappear and appear again"): from straight

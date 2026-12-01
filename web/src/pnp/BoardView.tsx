@@ -15,6 +15,8 @@ import * as THREE from 'three';
 import type { BoardModel } from './boardModel';
 import type { StackupSides } from './stackup';
 import { dragMode, noContextMenu, panTarget, type DragMode } from '../view3d/mouse';
+import { disposeGrid10, makeGrid10, snapOut } from '../view3d/grid10';
+import { GRID10_CORNER, Grid10Note } from '../view3d/Grid10Note';
 
 function cssColor(name: string, fallback: string): THREE.Color {
   try {
@@ -89,6 +91,7 @@ export function BoardView({
     outline?: THREE.LineSegments;
     camera?: THREE.PerspectiveCamera;
     travel?: THREE.Group;
+    grid?: THREE.Group;
   }>({});
   const onHotRef = useRef(onHot);
   onHotRef.current = onHot;
@@ -104,6 +107,8 @@ export function BoardView({
   const extRef = useRef(ext);
   extRef.current = ext;
   const [flipped, setFlipped] = useState(false);
+  /* False when no renderer could be made: then there is no grid, and no words about one. */
+  const [glOk, setGlOk] = useState(true);
   const onModelledRef = useRef(onModelled);
   onModelledRef.current = onModelled;
   /* Where the hover card sits (canvas px), and which part the POINTER is on —
@@ -125,6 +130,7 @@ export function BoardView({
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
     } catch {
       el.textContent = 'This browser has no WebGL, so the 3D view is not available.';
+      setGlOk(false);
       return;
     }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -616,6 +622,40 @@ export function BoardView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [travel?.x, travel?.y]);
 
+  /* 10 mm squares on the machine plane (founder 2026-12-01, `view3d/grid10.ts`), on whole multiples of 10 mm of
+   * machine X/Y, just above the travel area. Over the travel when `pnp` states one; otherwise round the board
+   * where it sits, so it follows a drag. Line sets, so the `__visibleParts` hook hides it with the other lines and
+   * `onBoard` never sees it (it casts at the board group only). */
+  const gridKey = travel
+    ? `t:${travel.x}x${travel.y}`
+    : model && model.parts.length
+      ? `b:${at.x},${at.y},${ext.maxX - ext.minX},${ext.maxY - ext.minY}`
+      : '';
+  useEffect(() => {
+    const { scene, draw } = kit.current;
+    if (!scene) return;
+    if (kit.current.grid) {
+      scene.remove(kit.current.grid);
+      disposeGrid10(kit.current.grid);
+      kit.current.grid = undefined;
+    }
+    if (!gridKey) {
+      draw?.();
+      return;
+    }
+    const t = travelRef.current;
+    const e = extRef.current;
+    const a = atRef.current;
+    const rect = t
+      ? { x0: 0, y0: 0, x1: t.x, y1: t.y }
+      : snapOut({ x0: a.x, y0: a.y, x1: a.x + (e.maxX - e.minX), y1: a.y + (e.maxY - e.minY) }, 10);
+    const grid = makeGrid10(rect, cssColor('--color-border', '#b9b2a6'), cssColor('--color-border-subtle', '#d8d2c6'));
+    grid.position.set(0, 0, -PLATE_T - 3 + 0.03);
+    scene.add(grid);
+    kit.current.grid = grid;
+    draw?.();
+  }, [gridKey]);
+
   function fit(what: 'board' | 'machine') {
     const { frame } = kit.current;
     const m = modelRef.current;
@@ -744,7 +784,8 @@ export function BoardView({
         </div>
       ) : null}
       {hotPart && card ? (
-        /* The ONE text on the canvas (founder: "remove the comments from the 3d"
+        /* The ONE text on the canvas besides the 10 mm grid's words (founder 2026-12-01: "In all 3d canvas show
+         * 10mm"; asked whether that covers PnP too: "pnp : yes") (founder: "remove the comments from the 3d"
          * · "when I hover the mouse on top of a component show it"): a card
          * beside the pointer — or beside the part, when the row is hovered in
          * the list — offset so it never covers the part, and flipped to the
@@ -775,6 +816,7 @@ export function BoardView({
           </dl>
         </div>
       ) : null}
+      {glOk && <Grid10Note testid="pnp-grid10-note" style={GRID10_CORNER} />}
     </div>
   );
 }

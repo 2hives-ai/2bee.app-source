@@ -2,6 +2,8 @@
    Colours come from the brand tokens through CSS custom properties; the solids
    themselves read the same properties at runtime (Scene3D.tsx). No hex here. */
 .t3d {
+  /* Positioned so the "10 mm grid" words (view3d/Grid10Note.tsx) sit in the canvas's top-right corner. */
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: stretch;
