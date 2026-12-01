@@ -291,7 +291,9 @@ test('edgeReach: the preset brim (5 mm + 0.1 gap) + 1; no brim and no skirt is 1
 });
 
 test('arrange with the brim margin keeps every part, and so its brim, off the plate edge (9 hooks, 2026-11-30)', () => {
-  const fps = Array.from({ length: 9 }, () => footprintOf(F(box(0, 0, 0, 80, 51, 80))));
+  // Without heights (levels): this test is about the margin, and its plant needs the area-packed layout that fills
+  // the plate to its 2 mm edge. With heights the travel-aware run may win with a layout that happens to stay clear.
+  const fps = Array.from({ length: 9 }, () => { const f = footprintOf(F(box(0, 0, 0, 80, 51, 80))); return { w: f.w, d: f.d, outline: f.outline }; });
   const margin = edgeReach({});
   const a = arrange(fps, PLATE, { gap: 5, margin });
   const inset = { x0: margin, y0: margin, x1: 256 - margin, y1: 256 - margin };
@@ -299,4 +301,85 @@ test('arrange with the brim margin keeps every part, and so its brim, off the pl
   // plant: the old 2 mm margin puts an outline inside the brim band, and the inset check says so
   const old = arrange(fps, PLATE, { gap: 5 });
   assert.ok(checkLayout(fps, old.placed, inset, 5).some((m) => /outside plate/.test(m)), 'the 2 mm layout should breach the brim band');
+});
+
+/*
+ * Founder 2026-12-01 (2 limit-switch brackets, 118 x 39.5 x 50 mm, laid on their side as mirror images): "when you
+ * rotate the 2 objects from about layer 50 the 2 tower should be close to each other so not much travel needed",
+ * "towers way goes up to Z axis". An L: a 118 x 39.5 x 10 base with a 20 x 39.5 x 40 tower on one end; its mirror
+ * has the tower on the other end.
+ */
+const L = () => F([...box(0, 0, 0, 118, 39.5, 10), ...box(0, 0, 10, 20, 39.5, 40)]);
+const Lmirror = () => F([...box(0, 0, 0, 118, 39.5, 10), ...box(98, 0, 10, 20, 39.5, 40)]);
+/** Where a point given relative to the part's box centre lands on the plate. */
+function onPlate(p: { x: number; y: number; rot: number }, lx: number, ly: number): [number, number] {
+  const t = (p.rot * Math.PI) / 180;
+  return [p.x + lx * Math.cos(t) - ly * Math.sin(t), p.y + lx * Math.sin(t) + ly * Math.cos(t)];
+}
+
+test('footprint levels: the base band is centred on the part, the tower bands on the tower', () => {
+  const f = footprintOf(L());
+  assert.ok(f.levels, 'levels present');
+  assert.equal(f.levels!.length, 2 * 50, '50 bands of 1 mm');
+  assert.ok(Math.abs(f.levels![0]) < 0.01 && Math.abs(f.levels![1]) < 0.01, `band 0 at the centre: ${f.levels![0]}, ${f.levels![1]}`);
+  assert.ok(Math.abs(f.levels![2 * 30] - -49) < 0.01, `band 30 on the tower (x -49): ${f.levels![2 * 30]}`);
+  assert.ok(Math.abs(f.levels![2 * 30 + 1]) < 0.01);
+});
+
+test('arrange: two mirrored L brackets are turned so their towers stand together (little travel up the towers)', () => {
+  const fps = [footprintOf(L()), footprintOf(Lmirror())];
+  const a = arrange(fps, PLATE, { gap: 5, margin: 6.1 });
+  assert.equal(a.plates, 1);
+  assert.deepEqual(checkLayout(fps, a.placed, { x0: 6.1, y0: 6.1, x1: 249.9, y1: 249.9 }, 5), []);
+  const t0 = onPlate(a.placed[0]!, -49, 0), t1 = onPlate(a.placed[1]!, 49, 0);
+  const dist = Math.hypot(t0[0] - t1[0], t0[1] - t1[1]);
+  assert.ok(dist < 50, `towers ${dist.toFixed(1)} mm apart (centre to centre); they should stand together`);
+  assert.ok(a.travel && a.travel.perLayer < 50, `travel reported: ${JSON.stringify(a.travel)}`);
+
+  // CONTROL: the same parts without heights are packed by area alone, and the towers land far apart. If this
+  // ever stops being far, the test above no longer proves the levels did it.
+  const bare = fps.map((f) => ({ w: f.w, d: f.d, outline: f.outline }));
+  const c = arrange(bare, PLATE, { gap: 5, margin: 6.1 });
+  const c0 = onPlate(c.placed[0]!, -49, 0), c1 = onPlate(c.placed[1]!, 49, 0);
+  const far = Math.hypot(c0[0] - c1[0], c0[1] - c1[1]);
+  assert.ok(far > 100, `without levels the towers are ${far.toFixed(1)} mm apart`);
+  assert.equal(c.travel, undefined);
+});
+
+test('arrange: parts without levels are placed exactly as before (no levels, no change)', () => {
+  const fps = Array.from({ length: 12 }, (_, i) => ({ w: 20 + i * 4, d: 15 + (i % 4) * 6 }));
+  const a = arrange(fps, PLATE, { gap: 5 });
+  const b = arrange(fps, PLATE, { gap: 5, travelSlack: 0 });
+  assert.deepEqual(a.placed, b.placed);
+  assert.equal(a.travel, undefined);
+});
+
+test("arrange: the founder's two Y brackets (towers 10 x 14 mm, inboard) end up stacked, towers facing across the gap", () => {
+  // Measured from the 2026-12-01 uploads: a 118 x 39.5 x 10 base; a tower at x 80..90, y 0..14 up to 50 mm on one,
+  // at x 28..38 on the other. Side by side in X the towers can get no closer than ~71 mm (what was printed before);
+  // stacked in Y with one turned they face each other across the 5 mm gap.
+  const A = F([...box(0, 0, 0, 118, 39.5, 10), ...box(80, 0, 10, 10, 14, 40)]);
+  const B = F([...box(0, 0, 0, 118, 39.5, 10), ...box(28, 0, 10, 10, 14, 40)]);
+  const fps = [footprintOf(A), footprintOf(B)];
+  const a = arrange(fps, PLATE, { gap: 5, margin: 6.1 });
+  assert.equal(a.plates, 1);
+  assert.deepEqual(checkLayout(fps, a.placed, { x0: 6.1, y0: 6.1, x1: 249.9, y1: 249.9 }, 5), []);
+  const t0 = onPlate(a.placed[0]!, 85 - 59, 7 - 19.75), t1 = onPlate(a.placed[1]!, 33 - 59, 7 - 19.75);
+  const dist = Math.hypot(t0[0] - t1[0], t0[1] - t1[1]);
+  assert.ok(dist < 30, `towers ${dist.toFixed(1)} mm apart`);
+  // CONTROL: packed by area alone they are side by side, ~71 mm apart
+  const c = arrange(fps.map((f) => ({ w: f.w, d: f.d, outline: f.outline })), PLATE, { gap: 5, margin: 6.1 });
+  const c0 = onPlate(c.placed[0]!, 85 - 59, 7 - 19.75), c1 = onPlate(c.placed[1]!, 33 - 59, 7 - 19.75);
+  assert.ok(Math.hypot(c0[0] - c1[0], c0[1] - c1[1]) > 60, 'without levels: side by side, towers far apart');
+});
+
+test('arrange with heights: 17 tall parts still one plate, still quick', () => {
+  const fps = Array.from({ length: 17 }, (_, i) => footprintOf(F([...box(0, 0, 0, 40, 30, 4), ...box(i % 3 ? 0 : 30, 0, 4, 10, 10, 60)])));
+  const t = performance.now();
+  const a = arrange(fps, PLATE, { gap: 5, margin: 6.1 });
+  const ms = performance.now() - t;
+  const bare = arrange(fps.map((f) => ({ w: f.w, d: f.d, outline: f.outline })), PLATE, { gap: 5, margin: 6.1 });
+  assert.equal(a.plates, bare.plates, 'travel never costs a plate');
+  assert.deepEqual(checkLayout(fps, a.placed, { x0: 6.1, y0: 6.1, x1: 249.9, y1: 249.9 }, 5), []);
+  assert.ok(ms < 3000, `arrange took ${ms.toFixed(0)} ms`);
 });

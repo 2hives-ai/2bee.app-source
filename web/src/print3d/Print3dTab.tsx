@@ -343,7 +343,7 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
       const fps = j.objects.map((o) => {
         const t = tris.current.get(j.files[o.file]?.sha256 ?? '');
         const f = t && t.length ? footprintOf(t) : { w: NaN, d: NaN };
-        return withSupport ? { w: f.w, d: f.d } : f;
+        return withSupport ? { w: f.w, d: f.d, ...(f.levels ? { levels: f.levels } : {}) } : f;
       });
       // the brim/skirt band around each part must stay on the plate too (edgeReach); the check uses the same inset plate
       const margin = Math.max(2, edgeReach(j.overrides), withSupport ? SUPPORT_SPREAD + 1 : 0);
@@ -368,7 +368,9 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
       const n = j.objects.length - tooBig.length;
       const note =
         `Arranged by this app: ${n} part${n === 1 ? '' : 's'} on ${a.plates} plate${a.plates === 1 ? '' : 's'}, ${gap} mm apart, ${Math.round(margin * 10) / 10} mm from the plate edge for the ${withSupport ? 'support' : 'brim'}, centred.${withSupport ? ' Support is on: parts are not nested into each other, so the support of one cannot grow into the next.' : ''}` +
-        (a.plates > 1 ? ` They do not fit on one plate, so ${a.plates} plates are used.` : '');
+        (a.plates > 1 ? ` They do not fit on one plate, so ${a.plates} plates are used.` : '') +
+        // founder 2026-12-01: towers that go up in Z stand near each other, so little travel between them
+        (a.travel ? ` Turns chosen so the parts' upper layers stand near each other: about ${Math.round(a.travel.perLayer)} mm between parts per layer (centre to centre, an estimate, not the slicer's travel).` : '');
       setPlan({ tooBig, note });
       for (const k of Object.keys(platesRef.current).map(Number)) if (k > a.plates) setPlate(k, null);
       const plateCount = a.plates;

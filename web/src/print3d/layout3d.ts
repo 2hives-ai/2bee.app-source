@@ -389,7 +389,18 @@ export interface Footprint {
    * centre of its XY box. Absent = the box itself (a w x d rectangle).
    */
   outline?: Float32Array;
+  /**
+   * Where the part's material is at each height: [x, y] per LEVEL_STEP mm band from the plate up (band k is
+   * centred at z = (k + 0.5) x LEVEL_STEP), relative to the centre of the XY box like `outline`; NaN where the part
+   * has nothing at that height. The centre is of the section's EDGES (length-weighted midpoints), not of its area:
+   * it needs no consistent winding, so a mesh with duplicate or non-manifold triangles still gives a usable answer.
+   * Used by `arrange` to turn parts so their upper layers (towers) stand near each other (founder 2026-12-01).
+   */
+  levels?: Float32Array;
 }
+
+/** Height of one band of `Footprint.levels`, mm. */
+export const LEVEL_STEP = 1;
 
 export interface Placed {
   /** 1-based plate. */
@@ -409,6 +420,13 @@ export interface Arrangement {
   placed: (Placed | null)[];
   tooBig: { index: number; reason: string }[];
   plates: number;
+  /**
+   * Travel between parts on the same plate, from their `levels`: as each part is placed, for every height band
+   * where it and an earlier part on its plate have material, its distance (centre to centre) to the nearest of them.
+   * `perLayer` is the mean of those distances, mm; `bands` how many were counted. Absent when no plate has two parts
+   * with levels. It estimates the moves between parts; it is not the slicer's travel.
+   */
+  travel?: { perLayer: number; bands: number };
 }
 
 /**
@@ -439,6 +457,39 @@ export interface ArrangeOpts {
   cell?: number;
   /** Turn step, degrees (default 15). */
   step?: number;
+  /**
+   * How much more plate area (used box) a candidate may take and still compete on travel, as a fraction (default
+   * 0.25). 0 = travel only breaks exact ties. A run that packs by area alone is always tried too, and fewer plates
+   * always wins, so this never costs a plate.
+   */
+  travelSlack?: number;
+}
+
+/** A part's `levels` turned by `deg` and moved by (x, y). */
+function placeLevels(lv: Float32Array, deg: number, x: number, y: number): Float64Array {
+  return placeOutline(lv, deg, x, y);
+}
+
+/**
+ * Travel of one part against parts already on the plate: for each band where it and at least one other have
+ * material, the distance to the nearest of them. Returns [sum mm, bands counted].
+ */
+function travelAgainst(me: Float64Array, others: readonly Float64Array[]): [number, number] {
+  let sum = 0, bands = 0;
+  for (let k = 0; k + 1 < me.length; k += 2) {
+    const x = me[k], y = me[k + 1];
+    if (!(x === x)) continue; // NaN: no material at this height
+    let best = Infinity;
+    for (const o of others) {
+      if (k + 1 >= o.length) continue;
+      const ox = o[k], oy = o[k + 1];
+      if (!(ox === ox)) continue;
+      const d = Math.hypot(x - ox, y - oy);
+      if (d < best) best = d;
+    }
+    if (best < Infinity) { sum += best; bands++; }
+  }
+  return [sum, bands];
 }
 
 /** The outline of a footprint: its triangles, or its box as two. */
@@ -587,10 +638,10 @@ class Board {
     this.pre = new Int32Array(H * (W + 1));
     this.last = new Int32Array(W * H).fill(-1);
   }
-  /** First free spot, lowest row then lowest column, for the raw raster `r` grown by `g` (or null). */
-  find(r: Raster, g: { rows: Int32Array[]; k: number }): { x: number; y: number } | null {
+  /** First free spot at row `from` or above, lowest row then lowest column, for the raw raster `r` grown by `g` (or null). */
+  find(r: Raster, g: { rows: Int32Array[]; k: number }, from = 0): { x: number; y: number } | null {
     const { W, H, pre, last } = this;
-    for (let py = 0; py + r.h <= H; py++) {
+    for (let py = from; py + r.h <= H; py++) {
       let px = 0;
       search: while (px + r.w <= W) {
         for (let j = 0; j < g.rows.length; j++) {
@@ -687,38 +738,105 @@ export function arrange(fps: readonly Footprint[], plate: PlateRect, opts: Arran
     (a: (typeof items)[0], b: (typeof items)[0]) => b.long - a.long || a.i - b.i,
     (a: (typeof items)[0], b: (typeof items)[0]) => b.d - a.d || b.area - a.area || a.i - b.i,
   ];
-  type Try = { plates: number; used: number; pos: Map<number, { plate: number; x: number; y: number; t: number; r: Raster }>; boards: Board[] };
+  const slack = opts.travelSlack ?? 0.25;
+  type Try = {
+    plates: number;
+    used: number;
+    travel: number;
+    bands: number;
+    pos: Map<number, { plate: number; x: number; y: number; t: number; r: Raster }>;
+    boards: Board[];
+  };
   let best: Try | null = null;
+  // With heights to compare, each order is also run with the FIRST part on every plate turned a half turn from its
+  // packing pick: that part has nothing to be near yet, so its turn is otherwise arbitrary, and two mirrored
+  // brackets put side by side then have their towers at the far ends (founder 2026-12-01, measured 123 mm apart).
+  // Runs: packing by area alone (as before 2026-12-01), then, with heights, travel-aware with and without the seed.
+  const runs: { seed: number; travel: boolean }[] = [{ seed: 0, travel: false }];
+  if (items.some((it) => fps[it.i].levels)) runs.push({ seed: 0, travel: true }, { seed: 180, travel: true });
+  for (const { seed, travel: useTravel } of runs)
   for (const ord of orders) {
     const list = [...items].sort(ord);
     const boards: Board[] = [];
+    /** Per board: the placed parts' levels, in board millimetres. */
+    const lvOn: Float64Array[][] = [];
+    /** Per board: the rows the placed parts' rasters end at (candidate rows to stack the next part above). */
+    const topsOn: number[][] = [];
     const pos: Try['pos'] = new Map();
+    let travel = 0, bands = 0;
     for (const it of list) {
       let done = false;
+      const lv = fps[it.i].levels;
       for (let b = 0; b <= boards.length && !done; b++) {
-        if (b === boards.length) boards.push(new Board(W, H));
+        if (b === boards.length) { boards.push(new Board(W, H)); lvOn.push([]); topsOn.push([]); }
         const bd = boards[b];
-        let pick: { x: number; y: number; t: number; r: Raster; score: number } | null = null;
+        type Cand = { x: number; y: number; t: number; r: Raster; score: number; area: number; tr: [number, number] | null; lvAt: Float64Array | null };
+        const cands: Cand[] = [];
         for (const t of it.turns) {
           const s = shapeAt(it.o, t, cell, gc);
-          const at = bd.find(s.r, s.g);
-          if (!at) continue;
-          const ux = Math.max(bd.ux, at.x + s.r.w), uy = Math.max(bd.uy, at.y + s.r.h);
-          const score = ux * uy * 4 + at.y * W + at.x;
-          if (!pick || score < pick.score) pick = { ...at, t, r: s.r, score };
+          const first = bd.find(s.r, s.g);
+          if (!first) continue;
+          // With heights to compare, also the first free spot above each part already here: two brackets stacked
+          // in Y can have their towers face each other where side by side in X they cannot (founder 2026-12-01).
+          const spots = [first];
+          if (useTravel && lv && lvOn[b].length)
+            for (const row of topsOn[b]) {
+              const at = bd.find(s.r, s.g, row + s.g.k); // a gap above it: starting AT its top row, the gap pushes the part sideways
+              if (at && !spots.some((q) => q.x === at.x && q.y === at.y)) spots.push(at);
+            }
+          for (const at of spots) {
+            const ux = Math.max(bd.ux, at.x + s.r.w), uy = Math.max(bd.uy, at.y + s.r.h);
+            const score = ux * uy * 4 + at.y * W + at.x;
+            // the part's box centre in board mm: the raster's min corner sits at (at.x, at.y) cells
+            const lvAt = lv && lvOn[b].length ? placeLevels(lv, t, at.x * cell - s.r.minX, at.y * cell - s.r.minY) : null;
+            cands.push({ ...at, t, r: s.r, score, area: ux * uy, tr: lvAt ? travelAgainst(lvAt, lvOn[b]) : null, lvAt });
+          }
+        }
+        // The packing pick, as before: the lowest score (used area, then lowest, then leftmost).
+        let pick: Cand | null = null;
+        for (const c of cands) if (!pick || c.score < pick.score) pick = c;
+        if (pick && useTravel && seed && lv && bd.ux === 0) {
+          // the seed run: the first part on this plate takes the half turn, if that costs no more than `slack` area
+          const want = (pick.t + seed) % 360;
+          const alt = cands.find((c) => c.t === want && c.area <= pick!.area * (1 + slack));
+          if (alt) pick = alt;
+        }
+        if (pick && useTravel && cands.some((c) => c.tr && c.tr[1] > 0)) {
+          // Founder 2026-12-01: towers that go up in Z should stand near each other, so there is little travel
+          // between them on the upper layers. The packing pick competes with every turn whose used area is within
+          // `slack` of the smallest; the least travel to the parts already on this plate wins, then the score.
+          // Without levels to compare (no part placed yet, or no heights) the packing pick stands unchanged.
+          const minArea = Math.min(...cands.map((c) => c.area));
+          const trOf = (c: Cand) => (c.tr && c.tr[1] ? c.tr[0] : Infinity);
+          for (const c of cands) {
+            if (c.area > minArea * (1 + slack)) continue;
+            const a = trOf(c), p = trOf(pick);
+            if (a < p - 1e-6 || (Math.abs(a - p) <= 1e-6 && c.score < pick.score)) pick = c;
+          }
         }
         if (pick) {
           bd.put(pick.r, pick.x, pick.y);
           pos.set(it.i, { plate: b + 1, x: pick.x, y: pick.y, t: pick.t, r: pick.r });
+          if (lv) lvOn[b].push(pick.lvAt ?? placeLevels(lv, pick.t, pick.x * cell - pick.r.minX, pick.y * cell - pick.r.minY));
+          topsOn[b].push(pick.y + pick.r.h);
+          if (pick.tr) { travel += pick.tr[0]; bands += pick.tr[1]; }
           done = true;
         } else if (b === boards.length - 1 && boards[b].ux === 0) {
           boards.pop(); // cannot happen for a part that fits an empty plate; never leave an empty plate behind
+          lvOn.pop();
+          topsOn.pop();
           break;
         }
       }
     }
     const used = boards.reduce((s, b) => s + b.ux * b.uy, 0);
-    if (!best || boards.length < best.plates || (boards.length === best.plates && used < best.used)) best = { plates: boards.length, used, pos, boards };
+    // fewest plates; then less travel between parts (by more than 1 %); then less used area
+    const better =
+      !best ||
+      boards.length < best.plates ||
+      (boards.length === best.plates &&
+        (travel < best.travel * 0.99 - 1e-6 || (travel <= best.travel * 1.01 + 1e-6 && used < best.used)));
+    if (better) best = { plates: boards.length, used, travel, bands, pos, boards };
   }
   const placed: (Placed | null)[] = fps.map(() => null);
   if (best) {
@@ -733,7 +851,12 @@ export function arrange(fps: readonly Footprint[], plate: PlateRect, opts: Arran
     });
   }
   tooBig.sort((a, b) => a.index - b.index);
-  return { placed, tooBig, plates: best ? best.plates : 0 };
+  return {
+    placed,
+    tooBig,
+    plates: best ? best.plates : 0,
+    ...(best && best.bands > 0 ? { travel: { perLayer: best.travel / best.bands, bands: best.bands } } : {}),
+  };
 }
 
 /* ── checkLayout: exact 2D geometry on the outlines, independent of the raster above ── */
@@ -861,9 +984,54 @@ export function footprintOf(tri: Float32Array): Footprint {
     if (Math.abs((bx - ax) * (qy - ay) - (by - ay) * (qx - ax)) < 1e-9) continue; // edge-on: covered by its neighbours in a closed solid
     o.push(ax - cx, ay - cy, bx - cx, by - cy, qx - cx, qy - cy);
   }
-  const f: Footprint = { w: s[0], d: s[1], ...(o.length ? { outline: Float32Array.from(o) } : {}) };
+  const lv = levelsOf(tri, b.min[2], cx, cy, s[2]);
+  const f: Footprint = { w: s[0], d: s[1], ...(o.length ? { outline: Float32Array.from(o) } : {}), ...(lv ? { levels: lv } : {}) };
   footprintCache.set(tri, f);
   return f;
+}
+
+/**
+ * `Footprint.levels` of a mesh: at the middle of each LEVEL_STEP band from `z0` up, the length-weighted centre of
+ * the section's edges, relative to (cx, cy). Null for a part under one band tall (nothing to keep near).
+ */
+function levelsOf(tri: Float32Array, z0: number, cx: number, cy: number, height: number): Float32Array | null {
+  const n = Math.floor(height / LEVEL_STEP + 1e-9);
+  if (n < 1) return null;
+  const sx = new Float64Array(n), sy = new Float64Array(n), sw = new Float64Array(n);
+  const P = [0, 0, 0], Q = [0, 0, 0];
+  for (let t = 0; t + 8 < tri.length; t += 9) {
+    const za = tri[t + 2], zb = tri[t + 5], zc = tri[t + 8];
+    const lo = Math.min(za, zb, zc), hi = Math.max(za, zb, zc);
+    if (!(hi > lo)) continue; // flat: lies in one plane, crosses no band middle except on its own plane
+    const k0 = Math.max(0, Math.ceil((lo - z0) / LEVEL_STEP - 0.5)), k1 = Math.min(n - 1, Math.floor((hi - z0) / LEVEL_STEP - 0.5));
+    for (let k = k0; k <= k1; k++) {
+      const z = z0 + (k + 0.5) * LEVEL_STEP;
+      let m = 0;
+      for (let e = 0; e < 3 && m < 2; e++) {
+        const i = t + 3 * e, j = t + 3 * ((e + 1) % 3);
+        const z1 = tri[i + 2], z2 = tri[j + 2];
+        if ((z1 - z) * (z2 - z) > 0 || z1 === z2) continue;
+        const u = (z - z1) / (z2 - z1);
+        const pt = m === 0 ? P : Q;
+        pt[0] = tri[i] + (tri[j] - tri[i]) * u;
+        pt[1] = tri[i + 1] + (tri[j + 1] - tri[i + 1]) * u;
+        m++;
+      }
+      if (m < 2) continue;
+      const len = Math.hypot(Q[0] - P[0], Q[1] - P[1]);
+      if (!(len > 0)) continue;
+      sx[k] += ((P[0] + Q[0]) / 2) * len;
+      sy[k] += ((P[1] + Q[1]) / 2) * len;
+      sw[k] += len;
+    }
+  }
+  const out = new Float32Array(2 * n);
+  let any = false;
+  for (let k = 0; k < n; k++) {
+    if (sw[k] > 0) { out[2 * k] = sx[k] / sw[k] - cx; out[2 * k + 1] = sy[k] / sw[k] - cy; any = true; }
+    else { out[2 * k] = NaN; out[2 * k + 1] = NaN; }
+  }
+  return any ? out : null;
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
