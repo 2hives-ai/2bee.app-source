@@ -40,6 +40,22 @@ export function machineFor(path: string): Machine | null {
   return null;
 }
 
+/**
+ * Why a design must NOT be sent to the router, or `null` when this check has no objection.
+ *
+ * Bug hunt 2026-12-01 P2: step 1 hid `_acnc`, but "Open in cnc" on every Designs card, in the
+ * design viewer and in 2bee.cad never asked, so an aluminium part was meshed, saved and planned
+ * on the wood router with a wood material and wood feeds. Same suffix rule as `machineFor`.
+ * Only `_acnc` is refused: a `_3d` or plain model sent to cnc is a deliberate expert action and
+ * gets one flat section, as the button says. That is a different question and is left open.
+ */
+export function routerRefusal(path: string): string | null {
+  if (/_acnc\.scad$/.test(path)) {
+    return `${path} is an ALUMINIUM part (_acnc). It is cut and drilled on a drill press, not on the wood router. It was NOT sent to cnc.`;
+  }
+  return null;
+}
+
 /** Only designs that are one job on one machine appear in step 1. */
 export function makeable(entries: readonly ShopEntry[]): ShopEntry[] {
   return entries.filter((e) => machineFor(e.path) !== null);

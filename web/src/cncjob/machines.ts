@@ -354,6 +354,18 @@ export function probeFields(s: { probeEnabled: boolean; touchPlateMm: string }):
 export const SPARE_COLLETS_MM: readonly number[] = [3.175, 6.35, 8.0];
 
 /** `MachineCfg` keys every host sends for the router: the operator's probe setting and plate, and the collet drawer. */
+/**
+ * One string that changes whenever a 2bee.cnc store field a router plan READS changes: the
+ * operator's material (`operatorMaterial`) and the probe / touch plate (`probeFields`, via
+ * `shopFields`). A page that plans from the store re-plans on this key.
+ * 🔴 Bug hunt 2026-12-01 P12: 2bee.cnc keyed its re-plan on material only and the Make step on
+ * the design only, so after the touch plate changed 15 → 10 mm the program sent still said
+ * `G10 L20 P1 Z15` and every cut ran 5 mm deep. A new field read by planning goes in HERE.
+ */
+export function planStoreKey(s: { material: string; materialStated: boolean; probeEnabled: boolean; touchPlateMm: string }): string {
+  return JSON.stringify([s.materialStated, s.material, s.probeEnabled, s.touchPlateMm]);
+}
+
 export function shopFields(s: { probeEnabled: boolean; touchPlateMm: string }): Record<string, unknown> {
   return { ...probeFields(s), spare_collets_mm: [...SPARE_COLLETS_MM] };
 }

@@ -11984,11 +11984,13 @@ export default function App() {
                       so rather than letting the button imply otherwise. */}
                   <button
                     data-testid="handover-run"
-                    disabled={runBuild.status !== 'ok' || streamSignal?.streaming === true}
+                    disabled={runBuild.status !== 'ok' || streamSignal?.streaming === true || busy}
                     title={
                       streamSignal?.streaming
                         ? streamSignal.why
-                        : runBuild.status === 'ok'
+                        : busy
+                          ? 'Re-planning. The program shown is from the settings before your last change, so it cannot be handed over yet.'
+                          : runBuild.status === 'ok'
                           ? 'Give this program to the Run tab. Nothing else ever changes what that tab holds.'
                           : runBuild.why
                     }
@@ -11999,6 +12001,10 @@ export default function App() {
                        * or a keyboard activation goes through. A refusal that
                        * exists only in an attribute is a refusal with one door. */
                       if (streamSignal?.streaming) return;
+                      /* P8 (bug hunt 2026-12-01): while `busy`, `runBuild` is still the LAST
+                       * completed plan, so a click here latched a program computed from
+                       * settings the operator had already changed. Same rule as Download. */
+                      if (busy) return;
                       if (
                         heldProgram &&
                         heldProgram.hash !== runBuild.program.hash &&

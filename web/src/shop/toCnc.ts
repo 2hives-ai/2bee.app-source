@@ -24,6 +24,7 @@ import { parseStl } from '../print3d/model';
 import { load as loadSaved, saveCadModel } from '../store';
 import { useCncStore } from '../store/cncStore';
 import { runDesignWorker } from './designWorker';
+import { routerRefusal } from '../make/setup';
 import { resolutionSentence } from '../cad/resolution';
 import type { CncHandoff, Pending3d, PendingDesign } from './handoff';
 
@@ -49,6 +50,10 @@ export async function designToCnc(
   d: PendingDesign,
   opts: { signal?: AbortSignal; parts?: number } = {},
 ): Promise<{ ok: true; cnc: CncHandoff } | { ok: false; why: string }> {
+  // P2 (bug hunt 2026-12-01): refused before anything is built or saved, so an aluminium part
+  // never reaches the drawings list the router plans from.
+  const notRouter = routerRefusal(d.path);
+  if (notRouter) return { ok: false, why: notRouter };
   const name = await freeDrawingName(d.title, d.source, (n) => loadSaved<unknown>('drawings', n));
   const r = await runDesignWorker({ path: d.path, source: d.source, files: d.files, recordName: name, layFlat: true, forMachine: true }, opts);
   if (!r.ok) return { ok: false, why: `it could not be built — ${r.why}` };

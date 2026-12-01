@@ -41,7 +41,7 @@ import { readInventory } from '../inventory';
 import { operatorMaterial } from '../jobMaterial';
 import { PrintChange, PrintSummary } from './printJob/PrintJob';
 import { isWorkpieceTopDatum } from '../cncjob/airCut';
-import { shopFields } from '../cncjob/machines';
+import { planStoreKey, shopFields } from '../cncjob/machines';
 import { buildPrintJob, printChecklist, PRINT_SEND_BLOCKER, resolveChoices, type Choice, type Resolved, type SlotId } from './printJob/job';
 import { designFile } from './printJob/file';
 
@@ -495,9 +495,13 @@ type RouterPlan =
  */
 function useRouterPlan(design: Design, enabled: boolean): RouterPlan | null {
   const [plan, setPlan] = useState<RouterPlan | null>(enabled ? { state: 'planning' } : null);
+  /* P12 (bug hunt 2026-12-01): re-plan when the material, probe or touch plate changes. This hook
+   * read them once per design, so a plate changed 15 → 10 mm kept `G10 L20 P1 Z15` in the program. */
+  const storeKey = useCncStore(planStoreKey);
   useEffect(() => {
     if (!enabled) return;
     let live = true;
+    setPlan({ state: 'planning' });
     (async () => {
       try {
         const lib: ScadLibrary = { files: new Map(Object.entries(design.files)), rootName: '', pickedAt: 0, skipped: [] };
@@ -544,7 +548,7 @@ function useRouterPlan(design: Design, enabled: boolean): RouterPlan | null {
     return () => {
       live = false;
     };
-  }, [design, enabled]);
+  }, [design, enabled, storeKey]);
   return plan;
 }
 

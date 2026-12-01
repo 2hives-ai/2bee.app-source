@@ -24,7 +24,7 @@ import { unsendable } from './simController';
 import { gcodeLines } from '../runProgram';
 import CutAssistant from './CutAssistant';
 import MachineCard from './MachineCard';
-import { addBridgeMachine, displayName, isSimulated, machineById, profileSummary, proposeHostname, setProfile, SIM_ID } from './machines';
+import { addBridgeMachine, planStoreKey, displayName, isSimulated, machineById, profileSummary, proposeHostname, setProfile, SIM_ID } from './machines';
 import { activeOn, enqueue, holdJob, newJobId, queueFor } from './jobs';
 import { applyBook, getState, sessionFor, setRegistry, useCncJobs, WHO } from './state';
 
@@ -74,7 +74,8 @@ export default function CncPage({ onJobs, onExpert }: { onJobs: () => void; onEx
   // 🔴 OR THE MATERIAL: `planDesign` reads it once from the store, and this page stays mounted
   // while Expert tools is open — a design planned on Plywood was sent with Plywood feeds and a
   // "Material: Plywood" note after the material was changed to MDF (bughunt 2026-11-15).
-  const material = useCncStore((s) => `${s.materialStated ? 1 : 0}:${s.material}`);
+  // P12 (bug hunt 2026-12-01): the probe and touch plate too, through one key (`planStoreKey`).
+  const material = useCncStore(planStoreKey);
   const toolKey = (machine?.toolIds ?? []).join('|') + '#' + (machine?.id ?? '') + '#' + (machine?.profile?.analysedAt ?? '') + '#' + material;
 
   /* Plan every item whose plan is missing: on add, on an applied change, and

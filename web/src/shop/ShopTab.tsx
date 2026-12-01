@@ -45,7 +45,7 @@ import { MineShelf, useMine } from './MineShelf';
 import { PcbShelf, usePcbBoards, type PcbState } from './PcbShelf';
 import { ArchivedShelf } from './ArchivedShelf';
 import { ARCHIVE_TITLE, archiveKeyOfEntry, archiveKeyOfMine, archiveKeyOfPcb, useArchive } from './archive';
-import { machineFor } from '../make/setup';
+import { routerRefusal, machineFor } from '../make/setup';
 import './shopCard.css';
 import { catalogueSubject, DesignViewer, ThumbButton } from './DesignViewer';
 import { ShopChat } from './ShopChat';
@@ -502,10 +502,12 @@ export default function ShopTab({ onOpened, fetchImpl }: ShopTabProps) {
                     type="button"
                     className="shop-card-act"
                     onClick={() => void open(e, t)}
-                    disabled={opening !== null}
+                    disabled={opening !== null || (t === 'cnc' && routerRefusal(e.path) !== null)}
                     data-testid={t === 'cad' ? `shop-open-${e.id}` : `shop-open-${t}-${e.id}`}
                     title={
-                      t === 'cad'
+                      t === 'cnc' && routerRefusal(e.path)
+                        ? routerRefusal(e.path)!
+                        : t === 'cad'
                         ? `Open ${e.title} in 2bee.cad`
                         : t === 'cnc'
                           ? `Send ${e.title} to cnc — it is cut as ONE flat section at one height`
