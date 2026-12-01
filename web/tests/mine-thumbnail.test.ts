@@ -27,7 +27,7 @@ function fakeStorage() {
 }
 
 const item = (title: string): MineItem => ({
-  id: `mine:${title}`, title, savedAt: 1, thumb: null, kind: 'cad', rec: null, verification: null, format: null, hasImports: false,
+  id: `mine:${title}`, title, savedAt: 1, thumb: null, kind: 'cad', rec: null, verification: null, format: null, hasImports: false, carried: 0,
 });
 const PNG = 'data:image/png;base64,AAAA';
 

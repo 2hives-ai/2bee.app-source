@@ -107,6 +107,26 @@ export interface CadSession {
    */
   undoStep: Snapshot | null;
   camera: CadCamera | null;
+  /**
+   * Where the editor's own source sits in its library (`selfPath`), and the library's files, so a design that
+   * `use`s another file still resolves it after a tab switch or a reload (founder 2026-12-01: the Y mount came
+   * back without its library, its `use <cnc_limit_switch_bracket_3d.scad>` could not resolve, and an AI change then
+   * replaced that line with invented geometry). Optional and degrading: absent ⇒ '' and no files, as before.
+   * `files` is left out when it would exceed {@link SESSION_FILES_MAX} characters, so the source itself still fits.
+   */
+  path?: string;
+  files?: Record<string, string> | null;
+}
+
+/** Largest library, in characters of source, the session stores beside the editor's text. */
+export const SESSION_FILES_MAX = 1_000_000;
+
+/** The library files to store, or null when there are none or they are over {@link SESSION_FILES_MAX}. */
+export function sessionFiles(files: ReadonlyMap<string, string> | null | undefined): Record<string, string> | null {
+  if (!files || files.size === 0) return null;
+  let n = 0;
+  for (const [k, v] of files) n += k.length + v.length;
+  return n <= SESSION_FILES_MAX ? Object.fromEntries(files) : null;
 }
 
 /**
@@ -150,10 +170,23 @@ export function readSession(raw: string | null | undefined): CadSession | null {
       savedName: typeof v.savedName === 'string' ? v.savedName : null,
       undoStep,
       camera: readCamera(v.camera),
+      path: typeof v.path === 'string' ? v.path : '',
+      files: readFiles(v.files),
     };
   } catch {
     return null;
   }
+}
+
+/** A stored library: an object of string → string, or null. One bad entry discards the library, never the session. */
+function readFiles(v: unknown): Record<string, string> | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out: Record<string, string> = {};
+  for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+    if (typeof x !== 'string') return null;
+    out[k] = x;
+  }
+  return Object.keys(out).length ? out : null;
 }
 
 export function readStoredSession(): CadSession | null {

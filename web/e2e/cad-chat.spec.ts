@@ -109,3 +109,41 @@ test('chat view: the code is hidden until Code is pressed, can be edited, and th
   await expect(page.getByTestId('cad-chat')).toBeVisible();
   await expect(page.getByTestId('cad-chat-code')).toHaveCount(0);
 });
+
+/*
+ * Founder 2026-12-01: a reply that deleted `use <...>` and drew its own guess of the part was applied, and he got "a
+ * different object". Now such a reply is not applied, the chat says why, and the code is unchanged. The session is
+ * seeded WITH its library (path + files), which is also the restore this change added.
+ */
+test('chat view: a reply that drops a use and invents the part is refused, the code unchanged', async ({ page }) => {
+  const MOUNT = 'use <part.scad>\nwidth = 30;\npart(width);\n';
+  const PART = 'module part(w) cube([w, 20, 10]);\n';
+  await page.addInitScript(
+    ([mount, part]) => {
+      window.localStorage.setItem(
+        '2bee.app.cad.session',
+        JSON.stringify({ v: 1, src: mount, baseline: '', savedName: null, undoStep: null, camera: null, path: 'm/mount.scad', files: { 'm/mount.scad': mount, 'm/part.scad': part } }),
+      );
+      window.localStorage.setItem('2bee.app.cad.chat-code', '1');
+    },
+    [MOUNT, PART],
+  );
+  await page.unroute(ENDPOINT);
+  await page.route(ENDPOINT, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      headers: { 'access-control-allow-origin': '*' },
+      body: JSON.stringify({ choices: [{ message: { role: 'assistant', content: '```openscad\n// Self-contained: geometry inlined.\ncube([45, 20, 10]);\n```' } }] }),
+    }),
+  );
+  await page.goto('/');
+  await page.getByTestId('tab-cad').click();
+  await expect(page.getByTestId('cad-files-used')).toContainText('part.scad');
+  await page.getByTestId('cad-chat-prompt').fill('make it 45 mm wide');
+  await page.getByTestId('cad-chat-send').click();
+  const reply = page.getByTestId('cad-chat-reply').last();
+  await expect(reply).toContainText('Not changed. The reply removed use/include <part.scad>');
+  await expect(page.getByTestId('cad-chat-code')).toHaveValue(MOUNT);
+  await expect(page.getByTestId('cad-chat-open-file')).toBeVisible();
+});

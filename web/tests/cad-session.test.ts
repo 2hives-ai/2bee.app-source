@@ -345,3 +345,43 @@ test('restoring the buffer did not remove the unsaved-changes guard', () => {
   assert.match(tab, /window\.addEventListener\('beforeunload', onLeave\);/, 'the leave guard was removed');
   assert.match(tab, /WHAT THIS GUARD NOW MEANS/, 'the guard survived with a stale reason attached to it');
 });
+
+/* ════════════════════════════════════════════════════════════════════════════
+   The design's path and library (founder 2026-12-01)
+   ════════════════════════════════════════════════════════════════════════════ */
+
+const { sessionFiles, SESSION_FILES_MAX } = await import('../src/cad/session.ts');
+
+test("the open file's path and its library come back, so a `use`d file still resolves after a tab switch", () => {
+  const files = { 'm/mount.scad': 'use <bracket.scad>\nb();\n', 'm/bracket.scad': 'module b() cube(5);\n' };
+  const back = readSession(JSON.stringify({ ...SESSION, path: 'm/mount.scad', files }))!;
+  assert.equal(back.path, 'm/mount.scad');
+  assert.deepEqual(back.files, files);
+  assert.equal(back.src, SESSION.src, 'the document is unchanged by the extra fields');
+});
+
+test('an older session without path/files, or a broken library, still restores the document', () => {
+  const old = readSession(JSON.stringify(SESSION))!;
+  assert.equal(old.path, '');
+  assert.equal(old.files, null);
+  const bad = readSession(JSON.stringify({ ...SESSION, path: 7, files: { 'a.scad': 5 } }))!;
+  assert.equal(bad.src, SESSION.src);
+  assert.equal(bad.path, '');
+  assert.equal(bad.files, null, 'one bad entry discards the library, never the session');
+});
+
+test('sessionFiles: none is null; over the cap is null (the source must still fit); under it is stored whole', () => {
+  assert.equal(sessionFiles(new Map()), null);
+  assert.equal(sessionFiles(null), null);
+  assert.deepEqual(sessionFiles(new Map([['a.scad', 'x']])), { 'a.scad': 'x' });
+  assert.equal(sessionFiles(new Map([['big.scad', 'x'.repeat(SESSION_FILES_MAX + 1)]])), null);
+});
+
+test('CadTab stores the path and the library, and seeds both from the session', () => {
+  const tab = source('cad', 'CadTab.tsx');
+  // PLANT: drop either line and this goes red.
+  assert.match(tab, /path: libRef\.current\.selfPath/);
+  assert.match(tab, /files: libRef\.current\.library === devLibrary \? null : sessionFiles\(libRef\.current\.library\.files\)/);
+  assert.match(tab, /opened\?\.files \? \{ files: new Map\(Object\.entries\(opened\.files\)\)/);
+  assert.match(tab, /useState\(\(\) => opened\?\.path \?\? ''\)/);
+});

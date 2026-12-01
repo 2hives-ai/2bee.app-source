@@ -57,6 +57,7 @@ import {
   SESSION_SHAPE,
   readStoredSession,
   writeSession,
+  sessionFiles,
   type CadSession,
 } from './session';
 import { list as listSaved, saveCadModel } from '../store';
@@ -715,12 +716,37 @@ function machineBuild(m: MachineSource, name: string, now: number): MachineBuild
   return buildMachineRecord({ name, source: m.source, opts: { host: makeLibraryHost(m.library), path: m.path }, now });
 }
 
+/**
+ * The files a build of `m` reads besides its own text (`use`/`include`), with the open file's path. Saved with the
+ * record (founder 2026-12-01: the Y mount reopened from Mine drew NOTHING, its `use <cnc_limit_switch_bracket_3d.scad>`
+ * refused, because the record carried only its own source). A fresh host, so the list is this source's.
+ */
+function savedClosure(m: MachineSource): { path: string; files: Record<string, string> } | null {
+  const host = makeLibraryHost(m.library);
+  try {
+    parseScad(m.source, { host, path: m.path });
+  } catch {
+    return null;
+  }
+  const files: Record<string, string> = {};
+  for (const r of host.reads) {
+    const t = m.library.files.get(r);
+    if (t !== undefined && r !== m.path) files[r] = t;
+  }
+  return Object.keys(files).length ? { path: m.path, files } : null;
+}
+
 async function writeCadModel(args: {
   name: string;
   machine: MachineSource;
 }): Promise<{ ok: true; stored: string } | { ok: false; why: string }> {
   const built = machineBuild(args.machine, args.name, Date.now());
   if (!built.ok) return { ok: false, why: `${built.refusal.headline}. ${built.refusal.detail}` };
+  const closure = savedClosure(args.machine);
+  if (closure) {
+    built.record.cad.path = closure.path;
+    built.record.cad.files = closure.files;
+  }
   try {
     await saveCadModel(built.record, Date.now());
   } catch (e) {
@@ -1322,9 +1348,15 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
    * reused across parses would keep reporting a resolution failure that has
    * since been fixed, and a stale red reads exactly like a stale green.
    */
-  const [library, setLibrary] = useState<ScadLibrary>(devLibrary);
+  /* The session brings back the design's library and path (founder 2026-12-01: a tab switch lost them, and the Y
+   * mount's `use <cnc_limit_switch_bracket_3d.scad>` stopped resolving). No stored library ⇒ the dev library, as before. */
+  const [library, setLibrary] = useState<ScadLibrary>(() =>
+    opened?.files ? { files: new Map(Object.entries(opened.files)), rootName: 'Designs', pickedAt: Date.now(), skipped: [] } : devLibrary,
+  );
   /** Where the editor's own source sits in the library, so `../` means something. */
-  const [selfPath, setSelfPath] = useState('');
+  const [selfPath, setSelfPath] = useState(() => opened?.path ?? '');
+  const libRef = useRef({ library, selfPath });
+  libRef.current = { library, selfPath };
 
   const parsed = useMemo(() => {
     const host = makeLibraryHost(library);
@@ -1620,6 +1652,9 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
       savedName: name,
       undoStep: e.past.length > 0 ? e.past[e.past.length - 1] : null,
       camera,
+      path: libRef.current.selfPath,
+      // the dev library is the whole cad tree and is fetched again on load: never stored
+      files: libRef.current.library === devLibrary ? null : sessionFiles(libRef.current.library.files),
     }),
     [],
   );
@@ -1638,7 +1673,7 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
       setSessionKept(writeSession(sessionNow(ed, savedName, cameraRef.current)));
     }, SESSION_SAVE_MS);
     return () => clearTimeout(id);
-  }, [ed, savedName, sessionNow]);
+  }, [ed, savedName, sessionNow, library, selfPath]);
 
   /**
    * Trigger 2 — the camera stopped moving. Written straight out: it is already

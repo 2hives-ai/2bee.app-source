@@ -197,6 +197,15 @@ export interface CadPayload {
 
   /** `[min, max]` over the written triangles. The CNC tab sections INSIDE this. */
   z_span_mm: [number, number];
+
+  /**
+   * Where the source sat in its library, and the files it `use`s / `include`s (path → text), as read when saved.
+   * Optional: absent on records saved before 2026-12-01 and on a source that imports nothing. Without them a saved
+   * design that draws its part from another file reopens drawing NOTHING (founder 2026-12-01, the Y mount).
+   * Not covered by `source_checksum`: the mesh was built from source + these files.
+   */
+  path?: string;
+  files?: Record<string, string>;
   /** The midpoint. Named the way `MESH_SAMPLES` names it: a guess about intent,
    *  not a default that is right. The core chooses this when given no Z. */
   mid_height_z_mm: number;

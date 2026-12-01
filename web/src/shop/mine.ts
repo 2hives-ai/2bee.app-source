@@ -36,8 +36,10 @@ export interface MineItem {
   verification: CadVerification | null;
   /** `kind === 'drawing'` only: the file format it was saved as. */
   format: string | null;
-  /** The source names files it does not carry (`use`/`include`). */
+  /** The source names files it does not carry (`use`/`include`): it imports, and the record holds none of them. */
   hasImports: boolean;
+  /** How many used files the record carries (saved 2026-12-01 on). */
+  carried: number;
 }
 
 const IMPORT_RE = /^\s*(use|include)\s*</m;
@@ -54,7 +56,8 @@ export function toMineItem(row: { name: string; saved_at: number; data: unknown 
     rec: cad,
     verification: cad ? verifyCadRecord(cad) : null,
     format: fmt,
-    hasImports: cad ? IMPORT_RE.test(cad.cad.source) : false,
+    hasImports: cad ? IMPORT_RE.test(cad.cad.source) && !(cad.cad.files && Object.keys(cad.cad.files).length) : false,
+    carried: cad && cad.cad.files ? Object.keys(cad.cad.files).length : 0,
   };
 }
 
@@ -72,8 +75,11 @@ export function minePath(m: MineItem): string {
 /** The design to hand to 2bee.cad or 3d. `null` for a drawing with no source. */
 export function mineDesign(m: MineItem): PendingDesign | null {
   if (!m.rec) return null;
-  const path = minePath(m);
-  return { id: m.id, title: m.title, path, source: m.rec.cad.source, files: { [path]: m.rec.cad.source } };
+  // A record saved with its used files (2026-12-01 on) reopens under its own path beside them, so `use <...>` resolves.
+  const c = m.rec.cad;
+  const files = c.files && typeof c.files === 'object' ? Object.fromEntries(Object.entries(c.files).filter(([, v]) => typeof v === 'string')) : {};
+  const path = typeof c.path === 'string' && c.path && Object.keys(files).length ? c.path : minePath(m);
+  return { id: m.id, title: m.title, path, source: c.source, files: { ...files, [path]: c.source } };
 }
 
 /** The CNC handoff: the row is ALREADY in the drawings list, so nothing is re-saved. */
@@ -102,7 +108,8 @@ export function mineNote(m: MineItem): string {
       ? 'Saved from 2bee.cad; its mesh was closed and nothing was refused when saved.'
       : 'Saved from 2bee.cad with constructs REFUSED — features are missing from its mesh.',
   );
-  if (m.hasImports) parts.push('It imports other files, which are not saved with it — they resolve only if 2bee.cad has them.');
+  if (m.hasImports) parts.push('It imports other files, which are not saved with it, so it may draw NOTHING when opened. Open the design from the catalogue and Save it again to keep them with it.');
+  else if (m.carried) parts.push(`It carries the ${m.carried} file${m.carried === 1 ? '' : 's'} it uses.`);
   return parts.join(' ');
 }
 

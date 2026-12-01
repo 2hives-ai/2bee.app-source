@@ -268,6 +268,24 @@ export function CadChat({ source, scad, onApply, onUndo, cfg, onPatch, autoAsk =
       push({ role: 'ai', tone: 'bad', text: STALE_FAILURE.headline, notes: [STALE_FAILURE.detail], applied: false });
       return;
     }
+    // Founder 2026-12-01, cnc_limit_switch_y_mount_3d.scad: a reply deleted `use <cnc_limit_switch_bracket_3d.scad>` and
+    // drew its own guess of the part instead ("Self-contained: geometry inlined", invented sizes), and the founder got
+    // "a different object". A reply that drops an import the open file had is not applied unless the request asked
+    // for exactly that; the part lives in the dropped file, and that is where it can be changed.
+    const dropped = droppedImports(source, out.source);
+    if (dropped.length && !asksToDropImports(ask, dropped)) {
+      const dir = (scad?.path ?? '').replace(/[^/]*$/, '');
+      const first = dropped[0].includes('..') ? null : dir + dropped[0];
+      push({
+        role: 'ai',
+        tone: 'bad',
+        text: `Not changed. The reply removed ${dropped.map((d) => `use/include <${d}>`).join(', ')} and drew its own version of the part instead. The part is drawn in ${dropped.join(', ')}; a guessed copy would be a different object. Open ${dropped.length === 1 ? 'that file' : 'the file that holds the part'} and ask there.`,
+        notes: [],
+        applied: false,
+        ...(onOpenFile && first ? { openFile: { path: first, prompt: ask } } : {}),
+      });
+      return;
+    }
     const ok = mayApply(out.review);
     if (ok) onApply(out.source);
     const r = out.review;
@@ -478,3 +496,16 @@ export function CadChat({ source, scad, onApply, onUndo, cfg, onPatch, autoAsk =
 }
 
 export default CadChat;
+
+/** The files `use`d or `include`d by `before` that `after` no longer imports (as written in the source). */
+export function droppedImports(before: string, after: string): string[] {
+  const imports = (t: string) => new Set([...t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '').matchAll(/\b(?:use|include)\s*<([^>]+)>/g)].map((m) => m[1].trim()));
+  const a = imports(after);
+  return [...imports(before)].filter((f) => !a.has(f));
+}
+
+/** Whether the request itself asks to drop those imports: it names the file, or asks to inline / make it self-contained. */
+export function asksToDropImports(ask: string, dropped: readonly string[]): boolean {
+  if (/\b(inline|self[- ]?contained|stand[- ]?alone|without (the )?(use|include)|remove (the )?(use|include)|copy (the )?geometry)\b/i.test(ask)) return true;
+  return dropped.some((d) => ask.includes(d.split('/').pop()!));
+}
