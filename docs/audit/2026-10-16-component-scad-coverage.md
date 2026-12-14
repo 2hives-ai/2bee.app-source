@@ -70,10 +70,12 @@ Only the imported RinthLabs `Feeder-Panelized` has KiCad library bodies.
 - **PARTIAL: `ESP32-S3-WROOM-1U-N8R8` (solar_box_comms, DNP) and `-N16R8` (outlet), plus the
   pnp_max_feeder_shield footprint.** `lib/components/esp32_s3.scad:esp32_s3` models the
   **WROOM-1** (PCB antenna, 18 × 25.5; variants `wroom1`/`wroom1_n16`/`wroom1_n8r2`). The **-1U**
-  is **18 × 19.2 × 3.2 with a u.FL**, per `hardware/datasheets/espressif_esp32-s3-wroom-1_datasheet.pdf.md:3144-3161`.
+  is **18 × 19.2 × 3.2 with a u.FL**, per `hardware/datasheets/espressif_esp32-s3-wroom-1_datasheet.pdf.md:2691-2735` (Figure 10-2).
   It is a different outline, so the model is the right family and the wrong part.
   ⚠ Side finding for `cad`: the same datasheet gives the WROOM-1's thickness as **3.1 ± 0.15**
-  (`:3015`), but `esp32_s3.scad` uses `mod_t = 3.2`. 3.2 is the -1U's value (`:3144`).
+  (`:2653`), but `esp32_s3.scad` uses `mod_t = 3.2`. 3.2 is the -1U's value (`:2695`).
+  *(Cites re-pointed 2026-12-13 after pcb's re-extraction `8d38e65366`; they read `:3144-3161`,
+  `:3015` and `:3144` against the old sidecar. The run transcript below keeps the old cite as it printed.)*
 - **UNSURE: `2.54mm 2*20P`** (sensor_pod_v3_soc 2x20 male header). Its pin geometry exists only
   inside `lib/components/luckfox_pico_zero.scad:lpz_board` (`lpz_hdr_*`), as part of the Luckfox
   board, not as a standalone header. Whether that serves the carrier-side part is `cad`'s call.

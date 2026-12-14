@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# 2bee-app-static-update — swap the 2bee.app prod static bundle on jamesave.
+#
+# INSTALLED COPY ONLY. This file in the working tree is the SOURCE of a root-owned command:
+#   /usr/local/sbin/2bee-app-static-update   (root:root 0755)
+# installed once from a sha256 that cyber has cleared (cyber ticket 2026-12-03-06-36-23). Never run
+# this file from the tree or from /tmp: every fleet lane runs as gbacs and can edit it, and root
+# would then run the edit. It refuses to run from any other path (check below).
+#
+# Usage (the founder types it; sudo logs the whole command line, hash included):
+#   sudo 2bee-app-static-update <commit10> <sha256>     install the bundle built from <commit10>
+#   sudo 2bee-app-static-update --rollback              swap static.old back
+#
+# Where the expected hash comes from: the command line ONLY, never a file. The build prints it
+# (`sha256sum` of the tarball, in the deploy note). A wrapper file that holds both tarball path and
+# hash is what cyber's finding 2 was about: whoever swaps the tarball swaps the hash.
+# ⚠ If ceo grants a NOPASSWD sudoers line for this command, the hash is only as trusted as whoever
+# invokes it. It still closes the root-runs-gbacs-file hole (findings 1, 3, 4); it does not make the
+# hash founder-checked unless the founder types it.
+#
+# What it guards:
+#   - The tarball path is FIXED by the commit: /home/gbacs/2bee-app-stage/2bee-app-dist-<commit10>.tar.gz.
+#     No caller-chosen path, so root never reads an arbitrary file for a caller.
+#   - Copy first, then hash the root-owned copy, then extract that same copy (closes the time-of-check/
+#     time-of-use gap of the old script, which hashed the gbacs-writable file and read it again).
+#   - The bundle holds only regular files and directories (no symlinks, devices, hard links), every
+#     member is under ./, and no member name contains "..".
+#   - build-info.json in the bundle names the same commit as the argument.
+#   - 🔴 A restart IS needed: the unit bind-mounts the dir (BindReadOnlyPaths=/data/app2bee-prod/static)
+#     and that mount pins the directory it found at start (measured 2026-11-29 22:58).
+#
+# 🔴 The tarball MUST be a dist built by software/backend/scripts/deploy_app_2bee.sh (full run, not
+# --build-only), because that run pushes the src-<commit> mirror tag (legal 2026-11-29-15-27-01).
+# This command does not check the mirror (root makes no network call); the deploy note must.
+#
+# Exit codes: 0 swapped and the unit is active · 1 refused or failed (nothing swapped unless the line
+# says so) · 2 bad invocation.
+set -euo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+SELF=/usr/local/sbin/2bee-app-static-update
+BASE=/data/app2bee-prod
+STAGE_DIR=/home/gbacs/2bee-app-stage
+WORK=/root/run/2bee-app-static
+UNIT=2bee-app-prod.service
+
+die() { echo "REFUSED: $*" >&2; exit 1; }
+usage() { echo "usage: sudo 2bee-app-static-update <commit10> <sha256> | --rollback" >&2; exit 2; }
+
+[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
+# Refuse to run as anything but the installed root-owned copy.
+[ "$(readlink -f "$0")" = "$SELF" ] || die "run only as $SELF (this is $(readlink -f "$0"))"
+[ "$(stat -c '%u:%g' "$SELF")" = "0:0" ] || die "$SELF is not root:root"
+case "$(stat -c '%a' "$SELF")" in 755|750|700|555|550|500) ;; *) die "$SELF is writable by non-root";; esac
+
+install -d -o root -g root -m 0700 /root/run "$WORK"
+exec 9>"$WORK/lock"
+flock -n 9 || die "another 2bee-app-static-update is running"
+
+restart_and_check() {
+  systemctl restart "$UNIT"
+  systemctl is-active "$UNIT"
+}
+
+if [ "${1:-}" = "--rollback" ]; then
+  [ $# -eq 1 ] || usage
+  [ -s "$BASE/static.old/index.html" ] || die "no usable $BASE/static.old"
+  echo "== before: $(cat "$BASE/static/build-info.json")"
+  rm -rf "$BASE/static.rb"
+  mv "$BASE/static" "$BASE/static.rb"
+  mv "$BASE/static.old" "$BASE/static"
+  mv "$BASE/static.rb" "$BASE/static.old"
+  echo "== after:  $(cat "$BASE/static/build-info.json")"
+  restart_and_check
+  echo "== rolled back; the bundle it replaced is now $BASE/static.old"
+  exit 0
+fi
+
+[ $# -eq 2 ] || usage
+COMMIT="$1"; WANT="$2"
+[[ "$COMMIT" =~ ^[0-9a-f]{10}$ ]] || { echo "commit must be 10 lowercase hex characters" >&2; exit 2; }
+[[ "$WANT" =~ ^[0-9a-f]{64}$ ]] || { echo "sha256 must be 64 lowercase hex characters" >&2; exit 2; }
+
+SRC="$STAGE_DIR/2bee-app-dist-$COMMIT.tar.gz"
+COPY="$WORK/dist-$COMMIT.tar.gz"
+rm -f "$COPY"
+# Copy first. Refuse a symlink at the source path; the hash check below is what makes any race
+# here harmless (a swapped source produces a copy whose hash does not match).
+[ -f "$SRC" ] && [ ! -L "$SRC" ] || die "no regular file $SRC"
+install -o root -g root -m 0600 "$SRC" "$COPY"
+GOT="$(sha256sum "$COPY" | cut -d' ' -f1)"
+# The got-hash is not printed: it is a hash of a file root read on a caller's behalf.
+[ "$GOT" = "$WANT" ] || { rm -f "$COPY"; die "sha256 of $SRC does not match the one given"; }
+echo "== sha256 ok on the root-owned copy: $WANT"
+
+# Every member a regular file or directory, under ./, with no "..".
+LISTING="$(tar -tvzf "$COPY")" || { rm -f "$COPY"; die "tar cannot list the bundle"; }
+BAD_TYPES="$(printf '%s\n' "$LISTING" | cut -c1 | grep -v -E '^[-d]$' | sort | uniq -c || true)"
+[ -z "$BAD_TYPES" ] || { rm -f "$COPY"; die "bundle has members that are not files or directories: $BAD_TYPES"; }
+NAMES="$(tar -tzf "$COPY")"
+BAD_NAMES="$(printf '%s\n' "$NAMES" | grep -v -E '^\./' || true)$(printf '%s\n' "$NAMES" | grep -E '(^|/)\.\.(/|$)' || true)"
+[ -z "$BAD_NAMES" ] || { rm -f "$COPY"; die "bundle has member names outside ./ or with '..'"; }
+
+echo "== before: $(cat "$BASE/static/build-info.json")"
+rm -rf "$BASE/static.new"; mkdir -m 0755 "$BASE/static.new"
+tar -xzf "$COPY" --no-same-owner --no-same-permissions -C "$BASE/static.new"
+rm -f "$COPY"
+[ -s "$BASE/static.new/index.html" ] && [ -s "$BASE/static.new/build-info.json" ] \
+  || { rm -rf "$BASE/static.new"; die "bundle has no index.html/build-info.json"; }
+NEW_COMMIT="$(sed -n 's/.*"commit":"\([0-9a-f]*\)".*/\1/p' "$BASE/static.new/build-info.json")"
+[ "${NEW_COMMIT:0:10}" = "$COMMIT" ] \
+  || { rm -rf "$BASE/static.new"; die "build-info.json names commit '${NEW_COMMIT:-none}', not $COMMIT"; }
+chown -R root:root "$BASE/static.new"; chmod -R a+rX,go-w "$BASE/static.new"
+rm -rf "$BASE/static.old"; mv "$BASE/static" "$BASE/static.old"; mv "$BASE/static.new" "$BASE/static"
+echo "== after:  $(cat "$BASE/static/build-info.json")"
+restart_and_check
+echo "== previous bundle kept at $BASE/static.old (rollback: sudo 2bee-app-static-update --rollback)"

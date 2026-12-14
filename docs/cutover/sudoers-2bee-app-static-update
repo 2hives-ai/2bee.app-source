@@ -1,0 +1,7 @@
+# /etc/sudoers.d/2bee-app-static-update  (root:root 0440; install through visudo -cf first)
+# Source: software/2bee.app/docs/cutover/sudoers-2bee-app-static-update (ceo 2026-12-03-06-39-55).
+# gbacs may run this one root-owned, cyber-cleared command without a password. Nothing else.
+# This host runs sudo-rs, which supports only exact arguments, "" or a trailing *: the two-argument
+# shape (<commit10> <sha256>) cannot be written here. The command enforces it itself and exits 2 on
+# anything else; its only other accepted form is --rollback, which this line therefore also allows.
+gbacs ALL=(root) NOPASSWD: /usr/local/sbin/2bee-app-static-update *

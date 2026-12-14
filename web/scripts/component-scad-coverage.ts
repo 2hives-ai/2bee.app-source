@@ -48,7 +48,7 @@ const REVIEWED: Record<string, { cls: Cls; at?: string; note: string }> = {
   'ESP32-S3-WROOM-1U-N8R8': {
     cls: 'PARTIAL',
     at: 'hardware/cad/lib/components/esp32_s3.scad:esp32_s3',
-    note: 'models ESP32-S3-WROOM-1 (PCB antenna, 18x25.5; variants wroom1/n16/n8r2). The -1U is 18x19.2x3.2 with u.FL (hardware/datasheets/espressif_esp32-s3-wroom-1_datasheet.pdf.md:3144-3161) and is not a variant',
+    note: 'models ESP32-S3-WROOM-1 (PCB antenna, 18x25.5; variants wroom1/n16/n8r2). The -1U is 18x19.2x3.2 with u.FL (hardware/datasheets/espressif_esp32-s3-wroom-1_datasheet.pdf.md:2691-2735, Figure 10-2; was :3144-3161 before the 2026-12-13 re-extraction, 8d38e65366) and is not a variant',
   },
   'ESP32-S3-WROOM-1U-N16R8': {
     cls: 'PARTIAL',

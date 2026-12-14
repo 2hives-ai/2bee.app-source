@@ -94,10 +94,29 @@ function matrices(): { file: string; committed: string | null; data: Record<stri
     });
 }
 
+// A board pcb has DECLARED removed is not listed at all (ceo 2026-12-15-08-01-32, audit S9: the public
+// index still showed autoframe_motor, founder "there is no autoframe_motor"). The declaration is pcb's
+// `**State: removed**` field in `_DEFERRED.md` or `_SUPERSEDED.md` (pcb reads the same field for its
+// retirement report). A DEFERRED or SUPERSEDED board that is not removed stays listed: its records are
+// still pcb's live evidence, and its order hold shows in the tab. Every skipped dir is printed.
+const removed: string[] = [];
+function removedBy(dir: string): string | null {
+  for (const f of ['_DEFERRED.md', '_SUPERSEDED.md']) {
+    const p = join(dir, f);
+    if (existsSync(p) && /^\*\*State:\s*removed\*\*\s*$/im.test(readFileSync(p, 'utf8'))) return `${f}: State: removed`;
+  }
+  return null;
+}
+
 function boardsOnDisk(): { id: string; dir: string; fab: string }[] {
   const out: { id: string; dir: string; fab: string }[] = [];
   for (const d of readdirSync(PCB, { withFileTypes: true })) {
     if (!d.isDirectory()) continue;
+    const why = removedBy(join(PCB, d.name));
+    if (why) {
+      removed.push(`${d.name} (${why})`);
+      continue;
+    }
     const fab = join(PCB, d.name, 'fab');
     if (!existsSync(fab)) continue;
     const fabs = [fab, ...readdirSync(fab, { withFileTypes: true }).filter((s) => s.isDirectory()).map((s) => join(fab, s.name))];
@@ -206,7 +225,8 @@ function main(): number {
     `pcb-gates: ${boards.length} board(s) → ${rel(OUT)} · gate names ${Object.keys(snap.gateNames).length} · ` +
       `matrix rows: ${boards.filter((b) => b.matrix).map((b) => `${b.id}(${Object.keys(b.matrix!.rows).length}${b.matrix!.generatorSha ? ',sha' : ''})`).join(' ') || 'none'} · ` +
       `erc ${boards.reduce((n, b) => n + b.erc.length, 0)} · drc ${boards.reduce((n, b) => n + b.drc.length, 0)} · ` +
-      `do-not-order ${boards.filter((b) => b.fab.doNotOrder.length).map((b) => b.id).join(',') || 'none'}`
+      `do-not-order ${boards.filter((b) => b.fab.doNotOrder.length).map((b) => b.id).join(',') || 'none'} · ` +
+      `not listed, declared removed: ${removed.join(', ') || 'none'}`
   );
   return 0;
 }
