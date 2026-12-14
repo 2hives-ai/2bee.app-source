@@ -19,7 +19,7 @@
 // fresh record look stale (PENDING, a re-run); one too early would let a stale
 // record PASS. Only the first error is acceptable.
 //
-// Exit: 0 written · 2 could not run (no hardware/pcb, or the output could not be written).
+// Exit: 0 written · 1 refused (claim text outside matrix detail, see claims()) · 2 could not run (no hardware/pcb, or the output could not be written).
 // Run: `npm run pcb:gates` (also chained into `npm run build`).
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
@@ -204,6 +204,41 @@ function collect(b: { id: string; dir: string; fab: string }, mats: ReturnType<t
   };
 }
 
+// 🔴 OUTWARD-CLAIM STOP ON THIS PUBLIC FILE (ceo ruling 2026-12-15-08-16-03). This index is served on
+// 2bee.app. pcb's gate details carry reliability figures (MTBF / FIT, MIL-HDBK-217) and "passes at
+// ambient 60 °C" results for boards of which none is built, at an interim ambient the calculated in-box
+// bound contradicts. Read publicly, they are an operating range and a reliability claim we cannot back.
+// So a matrix row's detail that matches `claims()` is EMPTIED: the verdict and the board checksums stay,
+// no softer wording replaces it. IPC-2221 trace-rise lines ("10 °C" rise, geometry) do not match.
+// The match is on the TEXT, not on gate ids, so a new gate or a changed ambient is still caught.
+// Any OTHER field (erc, drc, verifiers, adjudications, fab) that matches makes this run exit 1 and write
+// nothing: a leak in a field nobody decided about is stopped, not quietly published. `guards` and
+// `gateNames` (gate_check.py's register text: what a gate stops, not a result) are exempt and reported.
+// Re-open: when the in-sun measurement is read, or 2027-02-14, whichever comes first.
+// FIT is matched in capitals only: it is a unit there, and "will not fit" is not one.
+const CLAIM_RELIABILITY = /MTBF|MIL-HDBK-217|\bFIT\b/;
+const CLAIM_TEMPERATURE = /ambient|Tj max|\bat -?\d+(?:\.\d+)? ?°C/i;
+const claims = (t: string) => CLAIM_RELIABILITY.test(t) || CLAIM_TEMPERATURE.test(t);
+
+function hideClaims(boards: BoardRecords[]): { hidden: string[]; leaks: string[] } {
+  const hidden: string[] = [];
+  for (const b of boards)
+    for (const [id, row] of Object.entries(b.matrix?.rows ?? {}))
+      if (typeof row?.detail === 'string' && claims(row.detail)) {
+        row.detail = '';
+        hidden.push(`${b.id}[${id}]`);
+      }
+  const leaks: string[] = [];
+  const walk = (x: unknown, path: string) => {
+    if (typeof x === 'string') {
+      if (claims(x)) leaks.push(`${path}: ${x.slice(0, 120)}`);
+    } else if (Array.isArray(x)) x.forEach((v, i) => walk(v, `${path}[${i}]`));
+    else if (x && typeof x === 'object') for (const [k, v] of Object.entries(x)) walk(v, `${path}.${k}`);
+  };
+  for (const b of boards) walk(b, b.id);
+  return { hidden, leaks };
+}
+
 function main(): number {
   if (!existsSync(PCB)) {
     console.error(`pcb-gates: ${PCB} does not exist — could not run`);
@@ -211,6 +246,11 @@ function main(): number {
   }
   const mats = matrices();
   const boards = boardsOnDisk().map((b) => collect(b, mats));
+  const { hidden, leaks } = hideClaims(boards);
+  if (leaks.length) {
+    console.error(`pcb-gates: REFUSED, nothing written — claim text (operating temperature / MTBF) left after matrix details were hidden:\n  ${leaks.join('\n  ')}`);
+    return 1;
+  }
   const snap: GatesSnapshot = {
     generatedAt: new Date().toISOString(),
     generator: 'scripts/build-pcb-gates.ts (reads records; runs nothing of pcb’s)',
@@ -226,7 +266,8 @@ function main(): number {
       `matrix rows: ${boards.filter((b) => b.matrix).map((b) => `${b.id}(${Object.keys(b.matrix!.rows).length}${b.matrix!.generatorSha ? ',sha' : ''})`).join(' ') || 'none'} · ` +
       `erc ${boards.reduce((n, b) => n + b.erc.length, 0)} · drc ${boards.reduce((n, b) => n + b.drc.length, 0)} · ` +
       `do-not-order ${boards.filter((b) => b.fab.doNotOrder.length).map((b) => b.id).join(',') || 'none'} · ` +
-      `not listed, declared removed: ${removed.join(', ') || 'none'}`
+      `not listed, declared removed: ${removed.join(', ') || 'none'} · ` +
+      `detail hidden (claim stop): ${hidden.length} row(s) ${hidden.join(' ')}`
   );
   return 0;
 }
