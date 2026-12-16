@@ -94,6 +94,7 @@ import {
   layFlat,
   plateFromArea,
   rotatePart,
+  settleNearest,
   separate,
   separationText,
   sizeOf,
@@ -702,11 +703,21 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
             if (fl.angle === 0) continue;
             next = [{ name: f.name, tri: fl.tri }];
           } else if (a.do === 'rotate') {
-            const t2 = rotatePart(tri, a.axis, a.deg);
+            let t2 = rotatePart(tri, a.axis, a.deg);
+            /* A quarter turn is about the plate's axes; a part whose faces are not square to them lands on an
+             * edge. Settle it onto the nearest flat face (see `settleNearest`), never onto the largest one. */
+            let settled = '';
+            if (contactArea(t2) < 1) {
+              const s = settleNearest(t2);
+              if (s.found && s.angle > 0) {
+                t2 = s.tri;
+                settled = `, then settled ${Math.round(s.angle * 10) / 10}° onto its nearest flat face`;
+              }
+            }
             const ca = contactArea(t2);
             out.push(
-              `${nm}: turned ${a.deg}° about ${a.axis.toUpperCase()}, now ${sizeText(sizeOf(bbox(t2)))}, ${Math.round(ca)} mm² on the plate.` +
-                (ca < 1 ? ' It now stands on an edge or a point: lay it flat or turn it back before printing.' : ''),
+              `${nm}: turned ${a.deg}° about ${a.axis.toUpperCase()}${settled}, now ${sizeText(sizeOf(bbox(t2)))}, ${Math.round(ca)} mm² on the plate.` +
+                (ca < 1 ? ' It now stands on an edge or a point: no flat face is within 30° of the plate, so turn it another way or lay it flat.' : ''),
             );
             next = [{ name: f.name, tri: t2 }];
           }

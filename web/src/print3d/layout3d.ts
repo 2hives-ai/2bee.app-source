@@ -351,6 +351,79 @@ export function layFlat(tri: Float32Array, opts: { maxPlanes?: number } = {}): F
   return { tri: out, normal: n, area: pick.area, height: h, axis, angle, found: true, text };
 }
 
+/**
+ * SETTLE ONTO THE NEAREST FLAT FACE (founder 2026-12-16, via CDP on his 3D tab: *"why the last move in the
+ * 3d positioning is rotating back to the original position instead of what I asked"*).
+ *
+ * A quarter turn is about the PLATE's axes, not the part's. A part whose faces are not square to the plate
+ * (the sill planter bracket's largest face is ~8° off Y, so after `layFlat` every side is ~8° off X and Y)
+ * lands on an EDGE after a 90° turn: 0 mm² on the plate, visibly tilted. The only remedy offered was
+ * `layFlat`, which always picks the LARGEST face and so turned the part straight back to where it started.
+ *
+ * This picks, among the faces the whole part can rest on (supporting planes, as in `layFlat`), the one
+ * whose outward normal is closest to straight down, and turns by that small angle only. It never turns
+ * more than `maxDeg`: a bigger correction is not "settling", it is a different orientation the person did
+ * not ask for, so the part is then left as it is and the caller says it stands on an edge.
+ */
+export function settleNearest(tri: Float32Array, maxDeg = 30): { tri: Float32Array; found: boolean; angle: number; area: number } {
+  const faces = supportFaces(tri);
+  let pick: { n: V3; area: number } | null = null;
+  for (const f of faces) {
+    const c = dot(f.n, DOWN);
+    if (!pick || c > dot(pick.n, DOWN) + 1e-9 || (Math.abs(c - dot(pick.n, DOWN)) <= 1e-9 && f.area > pick.area)) pick = f;
+  }
+  if (!pick) return { tri, found: false, angle: 0, area: 0 };
+  const angle = (Math.acos(Math.max(-1, Math.min(1, dot(pick.n, DOWN)))) * 180) / Math.PI;
+  if (angle > maxDeg) return { tri, found: false, angle, area: pick.area };
+  if (angle < 0.01) return { tri: transformDrop(tri, [1, 0, 0, 0, 1, 0, 0, 0, 1]), found: true, angle: 0, area: pick.area };
+  const axis = norm(cross(pick.n, DOWN));
+  return { tri: transformDrop(tri, rotMatrix(axis, (angle * Math.PI) / 180)), found: true, angle, area: pick.area };
+}
+
+/** Every plane of the mesh that the whole part lies on one side of, with its outward normal and area. */
+function supportFaces(tri: Float32Array): { n: V3; area: number }[] {
+  const T = Math.floor(tri.length / 9);
+  const b0 = bbox(tri);
+  const tol = Math.max(0.01, Math.hypot(...sizeOf(b0)) * 1e-5);
+  const ids = weldIds(tri, 1e-4);
+  const seen = new Set<number>();
+  const verts: number[] = [];
+  for (let i = 0; i < ids.length; i++) if (!seen.has(ids[i])) {
+    seen.add(ids[i]);
+    verts.push(tri[3 * i], tri[3 * i + 1], tri[3 * i + 2]);
+  }
+  const planes = new Map<string, { n: V3; d: number; area: number }>();
+  for (let t = 0; t < T; t++) {
+    const o = 9 * t;
+    const a: V3 = [tri[o], tri[o + 1], tri[o + 2]];
+    const c = cross([tri[o + 3] - a[0], tri[o + 4] - a[1], tri[o + 5] - a[2]], [tri[o + 6] - a[0], tri[o + 7] - a[1], tri[o + 8] - a[2]]);
+    const area2 = Math.hypot(c[0], c[1], c[2]);
+    if (area2 < 1e-9) continue;
+    let n: V3 = [c[0] / area2, c[1] / area2, c[2] / area2];
+    const lead = Math.abs(n[0]) > 1e-6 ? n[0] : Math.abs(n[1]) > 1e-6 ? n[1] : n[2];
+    if (lead < 0) n = [-n[0], -n[1], -n[2]];
+    const d = dot(n, a);
+    const key = `${Math.round(n[0] * 1000)},${Math.round(n[1] * 1000)},${Math.round(n[2] * 1000)},${Math.round(d * 20)}`;
+    const p = planes.get(key);
+    if (p) p.area += area2 / 2;
+    else planes.set(key, { n, d, area: area2 / 2 });
+  }
+  const out: { n: V3; area: number }[] = [];
+  for (const p of planes.values()) {
+    /* A sliver (under 1 mm²) is not a face a part can stand on. */
+    if (p.area < 1) continue;
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < verts.length; i += 3) {
+      const s2 = p.n[0] * verts[i] + p.n[1] * verts[i + 1] + p.n[2] * verts[i + 2];
+      if (s2 < lo) lo = s2;
+      if (s2 > hi) hi = s2;
+    }
+    if (hi <= p.d + tol) out.push({ n: p.n, area: p.area });
+    else if (lo >= p.d - tol) out.push({ n: [-p.n[0], -p.n[1], -p.n[2]], area: p.area });
+  }
+  return out;
+}
+
 /** Turn a part a quarter (or half) turn about X, Y or Z, then drop it onto the plate. */
 export function rotatePart(tri: Float32Array, axis: 'x' | 'y' | 'z', deg: 90 | 180 | 270): Float32Array {
   const a: V3 = axis === 'x' ? [1, 0, 0] : axis === 'y' ? [0, 1, 0] : [0, 0, 1];
@@ -1047,9 +1120,9 @@ export type LayoutAction =
 export const LAYOUT_ACTIONS_TEXT = [
   'LAYOUT ACTIONS (put them in "actions"; the app does them itself, checks them, and the person presses Apply):',
   '{"do": "separate"} - split every part into its separate solids, each its own part.',
-  '{"do": "lay_flat", "part": n} - turn part n (1-based, as listed in job.parts) onto its largest flat face; omit "part" for every part.',
+  '{"do": "lay_flat", "part": n} - turn part n (1-based, as listed in job.parts) onto its LARGEST flat face; omit "part" for every part. It ignores how the part is turned now, so after a rotate it usually turns the part straight back: never add it after or with a rotate unless the person asks for the largest face down.',
   '{"do": "arrange"} - place every part on the build plate(s), 5 mm apart, centred; more plates when they do not fit on one.',
-  '{"do": "rotate", "part": n, "axis": "x"|"y"|"z", "deg": 90|180|270} - turn part n about an axis, then put it back on the plate.',
+  '{"do": "rotate", "part": n, "axis": "x"|"y"|"z", "deg": 90|180|270} - turn part n about an axis, then put it back on the plate and settle it onto the flat face nearest to straight down (up to 30 degrees), so a side lies flat on the bed. "Push it down", "lay it on that side", "level it" after a turn need nothing more: the settle already did it.',
   'Separating, laying flat and arranging already happen automatically when a part arrives; propose them again when the person asks.',
 ].join('\n');
 

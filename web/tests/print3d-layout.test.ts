@@ -20,6 +20,7 @@ import {
   scrubOtherPrograms,
   separate,
   separationText,
+  settleNearest,
   sizeOf,
   transformDrop,
   validateLayoutActions,
@@ -382,4 +383,37 @@ test('arrange with heights: 17 tall parts still one plate, still quick', () => {
   assert.equal(a.plates, bare.plates, 'travel never costs a plate');
   assert.deepEqual(checkLayout(fps, a.placed, { x0: 6.1, y0: 6.1, x1: 249.9, y1: 249.9 }, 5), []);
   assert.ok(ms < 3000, `arrange took ${ms.toFixed(0)} ms`);
+});
+
+/* Founder 2026-12-16: "the last move in the 3d positioning is rotating back to the original position instead
+ * of what I asked". A part whose faces are 8° off the plate's axes lands on an edge after a 90° turn, and
+ * "lay flat" (largest face) turned it straight back. settleNearest turns it onto the NEAREST flat face. */
+test('settleNearest: a box turned 8° off the axes, then 90° about X, settles onto the side it was turned to, not the largest face', () => {
+  // 100 x 40 x 10: largest face is the 100 x 40 bottom. Spin 8° about Z, so its sides are off the X/Y axes.
+  const skew = transformDrop(F(box(0, 0, 0, 100, 40, 10)), rotMatrix([0, 0, 1], (8 * Math.PI) / 180));
+  const turned = rotatePart(skew, 'x', 90);
+  assert.ok(contactArea(turned) < 1, 'the 90° turn alone lands on an edge (this is the reported defect)');
+  // The old remedy turns it back onto the 100 x 40 face, i.e. undoes the turn.
+  assert.ok(Math.abs(contactArea(layFlat(turned).tri) - 4000) < 1, 'layFlat goes back to the largest face');
+  const s = settleNearest(turned);
+  assert.equal(s.found, true);
+  assert.ok(Math.abs(s.angle - 8) < 0.1, `settles by the 8° skew, not more: ${s.angle}`);
+  // The side it was turned onto is a 100 x 10 face: 1000 mm² down, 40 mm tall (the turn the person asked for).
+  assert.ok(Math.abs(contactArea(s.tri) - 1000) < 1, `contact ${contactArea(s.tri)}`);
+  assert.ok(Math.abs(sizeOf(bbox(s.tri))[2] - 40) < 0.01, `height ${sizeOf(bbox(s.tri))[2]}`);
+});
+
+test('settleNearest: leaves a part alone when no face is within maxDeg (it never makes a turn nobody asked for)', () => {
+  const tilted = transformDrop(F(box(0, 0, 0, 100, 40, 10)), rotMatrix([1, 0, 0], (45 * Math.PI) / 180));
+  const s = settleNearest(tilted, 30);
+  assert.equal(s.found, false);
+  assert.equal(s.tri, tilted);
+});
+
+test('settleNearest: a part already flat is not turned', () => {
+  const flat = F(box(0, 0, 0, 100, 40, 10));
+  const s = settleNearest(flat);
+  assert.equal(s.found, true);
+  assert.equal(s.angle, 0);
+  assert.ok(Math.abs(contactArea(s.tri) - 4000) < 1);
 });
