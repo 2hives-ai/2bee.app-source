@@ -193,6 +193,17 @@ export interface CadPreviewProps {
    */
   onSelectLeaves?: (leaves: MeshLeaf[]) => void;
   /**
+   * DRAW A MARK FOR THE AI (founder 2026-12-16: *"able to draw on cad 2bee_app to reference for the ai
+   * specific element (using mouse, right click and draw)"*). A right-CLICK (press and release, no drag)
+   * turns draw mode on; while it is on, a left-drag draws a freehand mark; a right-click or Esc turns it
+   * off. Right-DRAG still rotates (founder 2026-10-16, every 3D), so nothing else changes.
+   * Each finished stroke is ray-cast against the parts and reported once. Only points ON a part count,
+   * for the same reason a click on empty space reports nothing: a reference to a place that is not on
+   * the object would send the model a fake location. A stroke that touches no part reports nothing and
+   * says so on the view.
+   */
+  onDrawMark?: (mark: DrawMark) => void;
+  /**
    * OpenSCAD's `view/showAxes`. Draws the origin cross AND the corner gizmo —
    * `GLView.cc:196`, `:225` and `:198` all gate on this one flag.
    */
@@ -660,6 +671,46 @@ export interface PartPick {
   point: [number, number, number];
 }
 
+/** What one drawn stroke touched: the parts under it, in stroke order, and the extent of the points ON them. */
+export interface DrawMark {
+  parts: { id: string; label: string; line: number }[];
+  min: [number, number, number];
+  max: [number, number, number];
+  /** Stroke samples that landed on a part, of `samples` in all. */
+  onPart: number;
+  samples: number;
+}
+
+/**
+ * Fold the ray-cast samples of one stroke into a {@link DrawMark}. `null` when no sample landed on a part:
+ * the caller then sends nothing. Pure, so the rule that decides what reaches the model is testable
+ * without WebGL.
+ */
+export function summariseMark(
+  hits: ({ id: string; label: string; line: number; point: [number, number, number] } | null)[],
+): DrawMark | null {
+  const on = hits.filter((h): h is NonNullable<typeof h> => h !== null);
+  if (!on.length) return null;
+  const parts: DrawMark['parts'] = [];
+  for (const h of on) if (!parts.some((p) => p.id === h.id)) parts.push({ id: h.id, label: h.label, line: h.line });
+  const min: [number, number, number] = [Infinity, Infinity, Infinity];
+  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+  for (const h of on)
+    for (let i = 0; i < 3; i++) {
+      min[i] = Math.min(min[i], h.point[i]);
+      max[i] = Math.max(max[i], h.point[i]);
+    }
+  return { parts, min, max, onPart: on.length, samples: hits.length };
+}
+
+/** The text a drawn mark puts into an AI prompt: which parts (by source line) and where, in mm. */
+export function drawReference(m: DrawMark): string {
+  const f = (v: number) => (Math.round(v * 10) / 10).toString();
+  const axis = (i: number, n: string) => (f(m.min[i]) === f(m.max[i]) ? `${n} ${f(m.min[i])}` : `${n} ${f(m.min[i])} to ${f(m.max[i])}`);
+  const on = m.parts.map((p) => `${p.label} at line ${p.line}`).join(', ');
+  return `[drawn mark on ${on}; spans ${axis(0, 'x')}, ${axis(1, 'y')}, ${axis(2, 'z')} mm]`;
+}
+
 /** The text a pick puts into an AI prompt: line and point, so the model can find it in the source. */
 export function pickReference(p: PartPick): string {
   const f = (v: number) => (Math.round(v * 10) / 10).toString();
@@ -677,6 +728,7 @@ export function CadPreview({
   partHues = false,
   onPickPart,
   onSelectLeaves,
+  onDrawMark,
 }: CadPreviewProps) {
   const host = useRef<HTMLDivElement>(null);
   /* 🔴 THE CALLBACK GOES THROUGH A REF, and this is not ceremony. The setup
@@ -700,6 +752,10 @@ export function CadPreview({
   leavesNow.current = result.leaves ?? [];
   const selectOut = useRef(onSelectLeaves);
   selectOut.current = onSelectLeaves;
+  const drawOut = useRef(onDrawMark);
+  drawOut.current = onDrawMark;
+  /** Draw mode, mirrored into React only for the banner; the handlers read `drawing` in the effect. */
+  const [drawUi, setDrawUi] = useState<{ on: boolean; last: 'none' | 'sent' | 'missed' }>({ on: false, last: 'none' });
   /** Indices into `leavesNow` that are selected; reset whenever the mesh is rebuilt (the indices change with it). */
   const selected = useRef<Set<number>>(new Set());
   const kit = useRef<{
@@ -1208,7 +1264,10 @@ export function CadPreview({
      * dragging. That is a stutter with a cause nobody would find.
      */
     let cameraTimer: ReturnType<typeof setTimeout> | null = null;
+    /* The draw overlay is declared further down with the pointer handlers; this forwards to it once it exists. */
+    let clearDrawn = () => {};
     const cameraMoved = () => {
+      clearDrawn();
       if (cameraTimer !== null) clearTimeout(cameraTimer);
       cameraTimer = setTimeout(() => {
         cameraTimer = null;
@@ -1279,6 +1338,81 @@ export function CadPreview({
     let pressMoved = 0;
     let pressButton = -1;
     let pickMarker: THREE.Mesh | null = null;
+
+    /* ── DRAW MODE (founder 2026-12-16; see `onDrawMark`). The stroke is drawn on a 2D overlay in screen
+     * space, exactly where the hand went, and cleared when the camera moves: after an orbit the pixels no
+     * longer lie over what they marked. What the stroke MEANT was already captured as parts and mm when it
+     * ended, so clearing the picture loses nothing that was sent. */
+    let drawing = false;
+    let stroke: [number, number][] | null = null;
+    const overlay = document.createElement('canvas');
+    overlay.setAttribute('data-testid', 'cad-draw-overlay');
+    overlay.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1';
+    el.appendChild(overlay);
+    const sizeOverlay = (w: number, h: number) => {
+      const dpr = window.devicePixelRatio || 1;
+      overlay.width = Math.max(1, Math.round(w * dpr));
+      overlay.height = Math.max(1, Math.round(h * dpr));
+      overlay.getContext('2d')?.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+    const clearOverlay = () => overlay.getContext('2d')?.clearRect(0, 0, overlay.width, overlay.height);
+    const setDrawing = (on: boolean) => {
+      drawing = on;
+      stroke = null;
+      dom.setAttribute('data-draw', on ? 'on' : 'off');
+      dom.style.cursor = on ? 'crosshair' : '';
+      if (!on) clearOverlay();
+      setDrawUi({ on, last: 'none' });
+    };
+    dom.setAttribute('data-draw', 'off');
+    /** The part under a point in canvas pixels, and where on it; `null` over empty space. */
+    const partAt = (x: number, y: number, r: DOMRect) => {
+      const ray = new THREE.Raycaster();
+      ray.setFromCamera(new THREE.Vector2((x / r.width) * 2 - 1, -(y / r.height) * 2 + 1), camera);
+      const hit = ray.intersectObjects(
+        scene.children.filter((o) => o.name.startsWith('part:')),
+        false,
+      )[0];
+      const part = hit ? partsNow.current.find((p) => `part:${p.id}` === hit.object.name) : undefined;
+      return hit && part
+        ? { id: part.id, label: part.label, line: part.line, point: [hit.point.x, hit.point.y, hit.point.z] as [number, number, number] }
+        : null;
+    };
+    const strokeTo = (x: number, y: number) => {
+      const c = overlay.getContext('2d');
+      const prev = stroke?.[stroke.length - 1];
+      stroke?.push([x, y]);
+      if (!c || !prev) return;
+      c.strokeStyle = '#e5484d';
+      c.lineWidth = 3;
+      c.lineCap = 'round';
+      c.lineJoin = 'round';
+      c.beginPath();
+      c.moveTo(prev[0], prev[1]);
+      c.lineTo(x, y);
+      c.stroke();
+    };
+    const endStroke = () => {
+      const pts = stroke;
+      stroke = null;
+      if (!pts) return;
+      const r = dom.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) return;
+      /* At most 200 samples: a long stroke is thousands of pointer events, and the extent and the parts
+       * crossed do not need every one of them. */
+      const step = Math.max(1, Math.ceil(pts.length / 200));
+      const hits = pts.filter((_, i) => i % step === 0 || i === pts.length - 1).map(([x, y]) => partAt(x, y, r));
+      const mark = summariseMark(hits);
+      dom.setAttribute('data-draw-last', mark ? `sent:${mark.parts.length}` : 'missed');
+      if (mark) drawOut.current?.(mark);
+      setDrawUi({ on: drawing, last: mark ? 'sent' : 'missed' });
+    };
+    const drawKey = (e: KeyboardEvent) => {
+      if (drawing && e.key === 'Escape') setDrawing(false);
+    };
+    window.addEventListener('keydown', drawKey);
+    clearDrawn = clearOverlay;
+
     const pick = (e: PointerEvent) => {
       if (!pickOut.current) return;
       const r = dom.getBoundingClientRect();
@@ -1341,6 +1475,12 @@ export function CadPreview({
       pickOut.current({ id: part.id, label: part.label, line: part.line, point: [hit.point.x, hit.point.y, hit.point.z] });
     };
     const down = (e: PointerEvent) => {
+      if (drawing && e.button === 0 && !e.altKey) {
+        const r = dom.getBoundingClientRect();
+        stroke = [[e.clientX - r.left, e.clientY - r.top]];
+        (e.target as Element).setPointerCapture?.(e.pointerId);
+        return;
+      }
       pressX = e.clientX;
       pressY = e.clientY;
       pressMoved = 0;
@@ -1353,6 +1493,11 @@ export function CadPreview({
       (e.target as Element).setPointerCapture?.(e.pointerId);
     };
     const move = (e: PointerEvent) => {
+      if (stroke) {
+        const r = dom.getBoundingClientRect();
+        strokeTo(e.clientX - r.left, e.clientY - r.top);
+        return;
+      }
       if (!dragging) return;
       pressMoved = Math.max(pressMoved, Math.hypot(e.clientX - pressX, e.clientY - pressY));
       const dx = e.clientX - lx;
@@ -1385,10 +1530,18 @@ export function CadPreview({
       cameraMoved();
     };
     const up = (e: PointerEvent) => {
+      if (stroke) {
+        endStroke();
+        return;
+      }
       const wasClick = dragging && e.type === 'pointerup' && pressButton === 0 && pressMoved < 4 && !e.altKey && !e.shiftKey;
+      /* A right CLICK (no drag) toggles draw mode; a right DRAG is still an orbit. Only when the host
+       * listens for marks: otherwise draw mode would be a state with nowhere to send its result. */
+      const wasRightClick = dragging && e.type === 'pointerup' && pressButton === 2 && pressMoved < 4;
       dragging = false;
       panning = false;
-      if (wasClick) pick(e);
+      if (wasRightClick && drawOut.current) setDrawing(!drawing);
+      else if (wasClick && !drawing) pick(e);
     };
     const wheel = (e: WheelEvent) => {
       e.preventDefault();
@@ -1496,6 +1649,7 @@ export function CadPreview({
       viewW = w;
       viewH = h;
       renderer.setSize(w, h, false);
+      sizeOverlay(w, h);
       /* Both cameras take the aspect from here — the perspective one as
        * `.aspect`, the orthographic one as the width of its frustum. One call
        * site, so a resize cannot leave one of them stretched. */
@@ -1727,6 +1881,8 @@ export function CadPreview({
       dom.removeEventListener('pointerleave', up);
       dom.removeEventListener('wheel', wheel);
       dom.removeEventListener('contextmenu', ctx);
+      window.removeEventListener('keydown', drawKey);
+      overlay.remove();
       /* Built once here, so freed once here. `kit.current.dispose` is emptied
        * on every mesh and would take it. */
       for (const j of pivotJunk) j.dispose();
@@ -2218,6 +2374,7 @@ export function CadPreview({
           title={
             'Left-drag (or shift-drag) to move · right-drag (or alt-drag) to rotate · wheel to zoom toward the pointer · ' +
             'DOUBLE-CLICK to re-centre the view on what is under the cursor — the same on every 3D view in this app. ' +
+            (onDrawMark ? 'RIGHT-CLICK (no drag) to draw a mark for the AI; right-click again or Esc to stop. ' : '') +
             'The coloured X/Y/Z arrows mark the point all three turn about, NOT [0,0,0] — the plain ' +
             'grey cross with the dashed negative arms is the origin.'
           }
@@ -2292,6 +2449,25 @@ export function CadPreview({
           pointerEvents: 'none',
         }}
       >
+        {drawUi.on || drawUi.last === 'missed' ? (
+          <div
+            data-testid="cad-draw-banner"
+            role="status"
+            style={{
+              padding: '6px 8px',
+              borderRadius: 'var(--radius)',
+              background: 'var(--panel)',
+              border: `1px solid ${drawUi.last === 'missed' ? 'var(--warn)' : 'var(--line)'}`,
+              fontSize: 12,
+            }}
+          >
+            {drawUi.last === 'missed'
+              ? 'That mark touched no part, so nothing was sent to the AI. Draw over the part you mean.'
+              : drawUi.last === 'sent'
+                ? 'Mark added to your AI request. Draw another, or right-click or Esc to stop drawing.'
+                : 'Drawing: left-drag over a part to mark it for the AI. Right-click or Esc to stop.'}
+          </div>
+        ) : null}
         {stale && (
           <div
             data-testid="cad-preview-stale"

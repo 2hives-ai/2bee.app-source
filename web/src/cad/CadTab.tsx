@@ -11,7 +11,7 @@ import { leafReference, type MeshLeaf } from './mesh';
 import { FilesLine, designFiles } from './files';
 import { parseScad, sceneLines, type ScadResult, type SceneLine } from './scad';
 import { meshScene } from './mesh';
-import { CadPreview, pickReference, type CadCamera, type PartPick } from './preview';
+import { CadPreview, drawReference, pickReference, type CadCamera, type DrawMark, type PartPick } from './preview';
 import { ParamsPanel } from './ParamsPanel';
 import { BLANK_MODEL } from './blank';
 import { setParam, type Param, type ParamValue } from './params';
@@ -1664,6 +1664,16 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
     [view, patch],
   );
 
+  /* Founder 2026-12-16: a mark drawn on the 3D view (right-click, then drag) goes into the AI request
+   * exactly like a pick: as text naming the parts by source line and the mm extent of the mark. */
+  const onDrawMark = useCallback(
+    (m: DrawMark) => {
+      setCadPick({ nonce: Date.now(), text: drawReference(m) });
+      if (view !== 'chat') patch({ tab: 'ask' });
+    },
+    [view, patch],
+  );
+
   /* Founder 2026-11-13: change a design variable (turn a feature on/off) from a
    * control. It is an ordinary undoable edit of that one literal in the source. */
   const onParam = useCallback((p: Param, v: ParamValue) => {
@@ -2590,6 +2600,7 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
               initialCamera={opened?.camera ?? null}
               onCameraChange={onCameraChange}
               onPickPart={onPickPart}
+              onDrawMark={onDrawMark}
               onSelectLeaves={onSelectLeaves}
             />
           </div>
@@ -2902,6 +2913,7 @@ export function CadTab({ initialView, onOpenIn }: { initialView?: CadView; onOpe
               initialCamera={opened?.camera ?? null}
               onCameraChange={onCameraChange}
               onPickPart={onPickPart}
+              onDrawMark={onDrawMark}
               onSelectLeaves={onSelectLeaves}
             />
           </div>
