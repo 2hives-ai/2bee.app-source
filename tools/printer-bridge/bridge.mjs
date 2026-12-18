@@ -14,7 +14,8 @@
 //   POST /v1/start   {remote, amsMapping, expectTypes, bedType, confirm:'at-printer'}
 //   POST /v1/resume {confirm:'at-printer'} · POST /v1/pause {} · POST /v1/stop {}
 //   POST /v1/light {on} · POST /v1/fan {id, percent} · POST /v1/fanmode {mode}
-//   POST /v1/speed {level} · POST /v1/skip {ids, confirm:'skip'}  -> the status reply, read back after
+//   POST /v1/speed {level} · POST /v1/skip {ids, confirm:'skip'}
+//   POST /v1/filament {slot, type, color}  -> the status reply, read back after
 //
 // ═══════════════════════════════════════════════════════════════════════════
 // WHAT THIS DOES NOT DO
@@ -24,8 +25,10 @@
 //     MQTT_COMMANDS (project_file, pause, resume, stop) plus the pushall status
 //     request, the chamber light, one fan speed (set_fan), the fan mode
 //     (set_airduct), the print speed level (print_speed) and skipping objects of
-//     the running file (skip_objects). Each has ONE exact shape (see the *Valid
-//     functions). No G-code line, no AMS write, no calibration. Anything
+//     the running file (skip_objects), and one AMS slot's filament type + colour
+//     between prints (ams_filament_setting, with that type's own Bambu generic
+//     preset only). Each has ONE exact shape (see the *Valid functions). No
+//     G-code line, no AMS load/unload, no calibration. Anything
 //     else throws before a byte is written, and the tests assert what the fake
 //     printer actually received.
 //   · It never reports a command as done because it was SENT. Each print
@@ -1198,7 +1201,8 @@ export class MqttClient {
     // shape fanCommand builds; any other key, fan or speed is refused here, in the shared callee.
     const one = Object.keys(obj).length === 1;
     const fan = one && ((cmd === 'set_fan' && fanCommandValid(obj.print)) || (cmd === 'set_airduct' && fanModeCommandValid(obj.print))
-      || (cmd === 'print_speed' && speedCommandValid(obj.print)) || (cmd === 'skip_objects' && skipCommandValid(obj.print)));
+      || (cmd === 'print_speed' && speedCommandValid(obj.print)) || (cmd === 'skip_objects' && skipCommandValid(obj.print))
+      || (cmd === 'ams_filament_setting' && filamentCommandValid(obj.print)));
     if (fan) {
       this.sock.write(mqttPacket(0x30, Buffer.concat([mqttStr(`device/${this.serial}/request`), Buffer.from(JSON.stringify(obj), 'utf8')])));
       return;
@@ -1322,6 +1326,68 @@ export function skipCommandValid(p) {
     && p.command === 'skip_objects' && typeof p.sequence_id === 'string' && Array.isArray(p.obj_list) && p.obj_list.length > 0
     && p.obj_list.every((n) => Number.isInteger(n) && n >= 0);
 }
+
+/* AMS filament setting (founder 2026-12-18, "add it": change a slot's filament type and colour from the page).
+ * Command `ams_filament_setting`, as Bambu Studio sends it (MachineObject::command_ams_filament_settings; the name
+ * and the reply parse "can not find in amsList, ams_id= / trayList, tray_id=" are in the 02.08.00.06 binary).
+ * The printer stores filament id, preset id and nozzle range WITH the slot, and Bambu Studio resets a slot whose
+ * tray_info_idx, type and temperatures disagree ("The values of tray_info_idx and tray_type do not match"), so a
+ * type is only ever sent with ITS OWN generic preset, never with values the caller chose.
+ * Values: Bambu Studio 02.08.00.06, resources/profiles/BBL/filament/"Generic <T> @BBL X2D.json" (inherits followed),
+ * read 2026-12-18. Cross-check: this X2D reported ASA GFB98 240-280 in all three ASA slots that day.
+ * PET and PEEK have no Bambu generic X2D preset and are refused.
+ * 🔴 NOT YET RUN ON THE X2D when this landed: the slot shape (ams_id, slot_id, tray_id) and the external
+ * spool (ams_id 254) are from Bambu Studio's sender, not from a measured run. Every write is read back; a printer
+ * that does not report the new type and colour is 504, never "set". */
+export const FILAMENT_PRESETS = Object.freeze({
+  PLA: Object.freeze({ id: 'GFL99', setting: 'GFSL99_18', min: 190, max: 240 }),
+  PETG: Object.freeze({ id: 'GFG99', setting: 'GFSG99_16', min: 220, max: 270 }),
+  ASA: Object.freeze({ id: 'GFB98', setting: 'GFSB98_15', min: 240, max: 280 }),
+  ABS: Object.freeze({ id: 'GFB99', setting: 'GFSB99_14', min: 240, max: 280 }),
+  TPU: Object.freeze({ id: 'GFU99', setting: 'GFSU99_07', min: 200, max: 250 }),
+  PA: Object.freeze({ id: 'GFN99', setting: 'GFSN99_05', min: 240, max: 280 }),
+  PC: Object.freeze({ id: 'GFC99', setting: 'GFSC99_19', min: 260, max: 290 }),
+  PP: Object.freeze({ id: 'GFP97', setting: 'GFSP97_08', min: 220, max: 250 }),
+  PVA: Object.freeze({ id: 'GFS99', setting: 'GFSS99_15', min: 190, max: 240 }),
+  HIPS: Object.freeze({ id: 'GFS98', setting: 'GFSS98_13', min: 220, max: 270 }),
+});
+
+/** Where a slot id lives in the printer's protocol. AMS unit 1-4, tray 1-4; 'ext' = the external spool the
+ *  status reads (vir_slot[0], id 254). null = not a slot this bridge writes. */
+export function filamentTarget(slotId) {
+  if (slotId === 'ext') return { ams_id: 254, slot_id: 0, tray_id: 254 };
+  const m = /^ams([1-4])-([1-4])$/.exec(String(slotId));
+  return m ? { ams_id: Number(m[1]) - 1, slot_id: Number(m[2]) - 1, tray_id: Number(m[2]) - 1 } : null;
+}
+
+export function filamentCommand(slotId, type, color) {
+  const at = filamentTarget(slotId);
+  if (!at) throw new HttpError(400, `slot must be ams1-1 … ams4-4 or ext, not ${String(slotId).slice(0, 20)}`);
+  const f = FILAMENT_PRESETS[type];
+  if (!f) throw new HttpError(400, `type must be one of ${Object.keys(FILAMENT_PRESETS).join(', ')}. To empty a slot, take the spool out at the printer`);
+  if (!/^#[0-9a-fA-F]{6}$/.test(String(color))) throw new HttpError(400, 'color must be #rrggbb');
+  return { print: { sequence_id: '0', command: 'ams_filament_setting', ...at, tray_info_idx: f.id, setting_id: f.setting, tray_color: `${color.slice(1).toUpperCase()}FF`, nozzle_temp_min: f.min, nozzle_temp_max: f.max, tray_type: type } };
+}
+
+export function filamentCommandValid(p) {
+  if (!p || Object.keys(p).sort().join(',') !== 'ams_id,command,nozzle_temp_max,nozzle_temp_min,sequence_id,setting_id,slot_id,tray_color,tray_id,tray_info_idx,tray_type') return false;
+  if (p.command !== 'ams_filament_setting' || typeof p.sequence_id !== 'string') return false;
+  const ams = Number.isInteger(p.ams_id) && p.ams_id >= 0 && p.ams_id <= 3 && Number.isInteger(p.slot_id) && p.slot_id >= 0 && p.slot_id <= 3 && p.tray_id === p.slot_id;
+  const ext = p.ams_id === 254 && p.slot_id === 0 && p.tray_id === 254;
+  const f = Object.prototype.hasOwnProperty.call(FILAMENT_PRESETS, p.tray_type) ? FILAMENT_PRESETS[p.tray_type] : null;
+  return (ams || ext) && !!f && p.tray_info_idx === f.id && p.setting_id === f.setting && p.nozzle_temp_min === f.min && p.nozzle_temp_max === f.max
+    && typeof p.tray_color === 'string' && /^[0-9A-F]{6}FF$/.test(p.tray_color);
+}
+
+/** The raw tray the report gives for a slot id (the one slotsFromReport reads), or null. */
+function reportTray(p, slotId) {
+  if (slotId === 'ext') return (p && (p.vt_tray || (Array.isArray(p.vir_slot) ? p.vir_slot[0] : null))) || null;
+  const at = filamentTarget(slotId);
+  const u = at && ((p && p.ams && p.ams.ams) || []).find((x) => Number(x.id) === at.ams_id);
+  return (u && (u.tray || []).find((t) => Number(t.id) === at.slot_id)) || null;
+}
+/** A spool whose tag the AMS read: its filament comes from the spool, not from this page. */
+const rfidRead = (t) => /[1-9a-f]/i.test(String(t?.tag_uid ?? '')) || /[1-9a-f]/i.test(String(t?.tray_uuid ?? ''));
 
 /* What the printer is doing (stg_cur): Bambu Studio DeviceManager.cpp get_stage_string, 0-77.
  * A number outside the table is shown as its number, never guessed. */
@@ -1673,7 +1739,7 @@ export function createBridge(opts) {
       return send(200, { ok: true, bridge: '2bee.printer-bridge', api: 1, needsToken: true, peers: registryPeers() });
     }
 
-    const ROUTES = { '/v1/upload': 'upload', '/v1/progress': 'progress', '/v1/check': 'check', '/v1/status': 'status', '/v1/start': 'start', '/v1/pause': 'pause', '/v1/resume': 'resume', '/v1/stop': 'stop', '/v1/camera.jpg': 'camera', '/v1/light': 'light', '/v1/fan': 'fan', '/v1/fanmode': 'fanmode', '/v1/speed': 'speed', '/v1/skip': 'skip' };
+    const ROUTES = { '/v1/upload': 'upload', '/v1/progress': 'progress', '/v1/check': 'check', '/v1/status': 'status', '/v1/start': 'start', '/v1/pause': 'pause', '/v1/resume': 'resume', '/v1/stop': 'stop', '/v1/camera.jpg': 'camera', '/v1/light': 'light', '/v1/fan': 'fan', '/v1/fanmode': 'fanmode', '/v1/speed': 'speed', '/v1/skip': 'skip', '/v1/filament': 'filament' };
     const route = ROUTES[path] ?? null;
     if (!route) return fail(404, `no route ${path}; this bridge serves POST ${Object.keys(ROUTES).join(', ')}`);
     if (req.method !== 'POST') return fail(405, 'use POST', { Allow: 'POST, OPTIONS' });
@@ -1714,7 +1780,7 @@ export function createBridge(opts) {
           ? d.seen.list().map((x) => ({ ip: x.ip, model: x.model, name: x.name, connect: x.connect, serialTail: x.serial.slice(-4), isThisPrinter: !!serial && x.serial === serial, ageS: Math.round((Date.now() - x.at) / 1000) }))
           : null;
         const discoveryState = !d ? 'off' : d.listening ? 'listening' : `not listening: ${d.error || 'starting'}`;
-        return send(200, { reachable, haveCode: !!code, haveSerial: !!serial, printer, seen, discovery: discoveryState });
+        return send(200, { reachable, haveCode: !!code, haveSerial: !!serial, printer, seen, discovery: discoveryState, filamentTypes: Object.keys(FILAMENT_PRESETS) });
       }
 
       if (route === 'camera') {
@@ -1853,6 +1919,9 @@ export function createBridge(opts) {
     if (route === 'fan') {
       try { cmd = fanCommand(body.id, body.percent); } catch (e) { return fail(e.status ?? 400, e.message); }
     }
+    if (route === 'filament') {
+      try { cmd = filamentCommand(body.slot, body.type, body.color); } catch (e) { return fail(e.status ?? 400, e.message); }
+    }
     if (route === 'fanmode' && !(Number.isInteger(body.mode) && body.mode >= 0 && body.mode <= 15)) return fail(400, 'fanmode needs {"mode": <modeId the printer lists>}');
     if (route === 'speed' && !(Number.isInteger(body.level) && SPEED_LEVELS[body.level])) return fail(400, 'speed needs {"level": 1|2|3|4} (Silent, Standard, Sport, Ludicrous)');
     if (route === 'skip') {
@@ -1904,6 +1973,20 @@ export function createBridge(opts) {
           if (!ids.length) return reply(p);
           c.publish({ print: { sequence_id: String(Date.now() % 1e9), command: 'skip_objects', obj_list: ids } });
           const after = await c.waitFor((q) => Array.isArray(q.s_obj) && ids.every((n) => q.s_obj.map(Number).includes(n)), 15000, `skip ${ids.join(', ')} sent, but the printer did not report it`);
+          return reply(after);
+        }
+        if (route === 'filament') {
+          // Between prints only: a slot changed under a running job changes what the next filament swap loads.
+          if (!IDLE_STATES.includes(st)) throw new HttpError(409, `the printer is ${st || 'in an unknown state'}: filament slots are changed between prints`);
+          const tray = reportTray(p, body.slot);
+          if (!tray) throw new HttpError(409, `the printer reports no slot ${body.slot}`);
+          if (rfidRead(tray)) throw new HttpError(409, `${body.slot} holds a spool whose tag the AMS read (${tray.tray_type || 'no type'}): its filament comes from the spool`);
+          const want = (q) => slotsFromReport(q).find((x) => x.id === body.slot);
+          const same = (s) => !!s && s.type === body.type && s.color === body.color.toLowerCase();
+          if (same(want(p))) return reply(p);
+          cmd.print.sequence_id = String(Date.now() % 1e9);
+          c.publish(cmd);
+          const after = await c.waitFor((q) => same(want(q)), 10000, `${body.type} ${body.color} sent for ${body.slot}, but the printer did not report it`);
           return reply(after);
         }
         if (route === 'light') {

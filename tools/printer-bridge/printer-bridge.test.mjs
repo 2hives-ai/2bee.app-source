@@ -27,7 +27,7 @@ import { inflateRawSync, crc32 } from 'node:zlib';
 import { createHash, randomBytes, X509Certificate } from 'node:crypto';
 import {
   buildGcode3mf, remoteName, ENTRY_NAMES, FTP_VERBS, FtpsClient, parseArgs, resolveAccessCode, isLanIp, tlsOptionsFor,
-  uploadToPrinter, MQTT_COMMANDS, MqttClient, startCommand, fanCommand, fansFromReport, gcodeMeta, hmsFromReport, stageFromReport, statusFromReport, STAGES, hmsCode, splitJpegs, slotsFromReport, trayColor, gcodeFilamentTypes,
+  uploadToPrinter, MQTT_COMMANDS, MqttClient, startCommand, fanCommand, fansFromReport, gcodeMeta, hmsFromReport, stageFromReport, statusFromReport, STAGES, hmsCode, splitJpegs, slotsFromReport, trayColor, gcodeFilamentTypes, filamentCommand, filamentCommandValid, FILAMENT_PRESETS,
   Camera, onlineHmsTexts, setOnlineHms, loadOnlineHms, HMS_ONLINE_URL,
 } from './bridge.mjs';
 
@@ -637,6 +637,28 @@ test('MQTT side: only project_file, pause, resume, stop (+ pushall) can be publi
   assert.equal(wrote, 1);
 });
 
+test('MQTT side: ams_filament_setting only in the exact shape filamentCommand builds, with the type\'s own preset', () => {
+  const c = new MqttClient({ serial: SERIAL });
+  c.sock = { write: () => {} };
+  const ok = filamentCommand('ams1-3', 'PLA', '#ff6a13').print;
+  assert.deepEqual(ok, { sequence_id: '0', command: 'ams_filament_setting', ams_id: 0, slot_id: 2, tray_id: 2, tray_info_idx: 'GFL99', setting_id: 'GFSL99_18', tray_color: 'FF6A13FF', nozzle_temp_min: 190, nozzle_temp_max: 240, tray_type: 'PLA' });
+  assert.ok(filamentCommandValid(ok));
+  c.publish({ print: ok });
+  c.publish(filamentCommand('ext', 'ASA', '#ffffff'));
+  assert.deepEqual(filamentCommand('ext', 'ASA', '#ffffff').print.ams_id, 254);
+  for (const bad of [
+    { ...ok, nozzle_temp_max: 300 }, { ...ok, nozzle_temp_min: 100 }, { ...ok, tray_info_idx: 'GFB98' }, { ...ok, setting_id: '' },
+    { ...ok, tray_type: 'PET' }, { ...ok, tray_type: '' }, { ...ok, tray_type: 'constructor' }, { ...ok, tray_color: 'FF6A13' }, { ...ok, tray_color: 'ff6a13ff' },
+    { ...ok, ams_id: 4 }, { ...ok, tray_id: 3 }, { ...ok, slot_id: 4, tray_id: 4 }, { ...ok, ams_id: 255, slot_id: 0, tray_id: 254 }, { ...ok, extra: 1 },
+    { sequence_id: '0', command: 'ams_filament_setting', ams_id: 0, tray_id: 2, tray_color: 'FF6A13FF', nozzle_temp_min: 190, nozzle_temp_max: 240, tray_type: 'PLA', setting_id: '', tray_info_idx: 'GFL99' },
+  ]) assert.throws(() => c.publish({ print: bad }), /refusing MQTT command/, JSON.stringify(bad));
+  assert.throws(() => filamentCommand('ams1-5', 'PLA', '#000000'), /slot must be/);
+  assert.throws(() => filamentCommand('ams1-1', '', '#000000'), /take the spool out at the printer/);
+  assert.throws(() => filamentCommand('ams1-1', 'PEEK', '#000000'), /type must be one of/);
+  assert.throws(() => filamentCommand('ams1-1', 'PLA', 'red'), /#rrggbb/);
+  for (const [t, f] of Object.entries(FILAMENT_PRESETS)) assert.ok(filamentCommandValid(filamentCommand('ams1-1', t, '#123456').print), t);
+});
+
 test('MQTT side: set_fan only in the exact shape fanCommand builds', () => {
   const c = new MqttClient({ host: '127.0.0.1', port: 1, printerIp: '127.0.0.1', serial: SERIAL });
   c.sock = { write: () => assert.fail('a refused command must not reach the socket') };
@@ -807,8 +829,10 @@ test('access code: --code-file wins over env, and is never in the error text', (
 /* ───────────────────────────── fake MQTT printer ───────────────────────────── */
 
 /** A fake Bambu MQTT broker: one printer, state machine driven by the commands it receives. */
-function fakeMqtt({ state = 'IDLE', slot1 = '', slot3 = 'PETG', ignore = false, refuse = false } = {}) {
+function fakeMqtt({ state = 'IDLE', slot1 = '', slot3 = 'PETG', ignore = false, refuse = false, rfid3 = false } = {}) {
   const rec = { published: [], logins: [], state };
+  rec.trays = [{ id: '0', tray_type: slot1 }, { id: '1', tray_type: '' }, { id: '2', tray_type: slot3, ...(rfid3 ? { tag_uid: '5A3F00C1D2E3F401' } : {}) }, { id: '3', tray_type: '' }];
+  rec.vt = { tray_type: '' };
   const len = (n) => { const o = []; do { let b = n % 128; n = Math.floor(n / 128); if (n) b |= 0x80; o.push(b); } while (n); return Buffer.from(o); };
   const str = (x) => { const b = Buffer.from(x); const l = Buffer.alloc(2); l.writeUInt16BE(b.length); return Buffer.concat([l, b]); };
   const server = tls.createServer({ ...CERT }, (sock) => {
@@ -819,8 +843,8 @@ function fakeMqtt({ state = 'IDLE', slot1 = '', slot3 = 'PETG', ignore = false, 
       const print = {
         command: 'push_status', gcode_state: rec.state, subtask_name: rec.task ?? '', mc_percent: rec.state === 'RUNNING' ? 12 : 0,
         layer_num: 3, total_layer_num: 215, mc_remaining_time: 190, print_error: rec.error ?? 0, nozzle_temper: 249.5, nozzle_target_temper: 250, bed_temper: 70, bed_target_temper: 70,
-        ams: { ams: [{ id: '0', tray: [{ id: '0', tray_type: slot1 }, { id: '1', tray_type: '' }, { id: '2', tray_type: slot3 }, { id: '3', tray_type: '' }] }] },
-        vt_tray: { tray_type: '' },
+        ams: { ams: [{ id: '0', tray: rec.trays }] },
+        vt_tray: rec.vt,
         lights_report: [{ node: 'chamber_light', mode: rec.light ?? 'on' }],
         stg_cur: rec.state === 'RUNNING' ? 0 : 255, spd_lvl: rec.spd ?? 2, s_obj: rec.sobj ?? [],
         hms: [{ attr: 83887616, code: 131184 }],
@@ -863,6 +887,11 @@ function fakeMqtt({ state = 'IDLE', slot1 = '', slot3 = 'PETG', ignore = false, 
             if (cmd === 'set_airduct') rec.mode = j.print.modeId;
             if (cmd === 'print_speed') rec.spd = Number(j.print.param);
             if (cmd === 'skip_objects') rec.sobj = [...(rec.sobj ?? []), ...j.print.obj_list];
+            if (cmd === 'ams_filament_setting') {
+              const set = { tray_type: j.print.tray_type, tray_color: j.print.tray_color, tray_info_idx: j.print.tray_info_idx };
+              if (j.print.ams_id === 254) rec.vt = { ...rec.vt, ...set };
+              else if (j.print.ams_id === 0) rec.trays = rec.trays.map((x) => (Number(x.id) === j.print.tray_id ? { ...x, ...set } : x));
+            }
             if (cmd === 'project_file') {
               rec.task = j.print.subtask_name;
               if (refuse || !/^[0-9a-f]{32}$/.test(j.print.md5)) {
@@ -1320,6 +1349,56 @@ test('fan: set a settable fan, read back from the printer; refuse a fan the mode
     assert.equal(mq.commands().filter((c) => c === 'set_fan').length, 1);
     assert.equal(mq.rec.state, 'RUNNING', 'a fan change does not touch the print');
   } finally { await b.stop(); await mq.close(); }
+});
+
+test('filament: set a slot between prints and read it back; refusals never reach the printer', async (t) => {
+  if (!needCert(t)) return;
+  const mq = await fakeMqtt({ state: 'FINISH' });
+  const b = await start(mqttArgs(1, mq.port));
+  try {
+    let r = await request(b.port, { path: '/v1/check', headers: good, body: {} });
+    assert.deepEqual(r.json.filamentTypes, Object.keys(FILAMENT_PRESETS));
+    r = await request(b.port, { path: '/v1/filament', headers: good, body: { slot: 'ams1-3', type: 'ASA', color: '#7C4B00' } });
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(r.json.slots.find((s) => s.id === 'ams1-3'), { id: 'ams1-3', type: 'ASA', color: '#7c4b00' });
+    r = await request(b.port, { path: '/v1/filament', headers: good, body: { slot: 'ext', type: 'PLA', color: '#ffffff' } });
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(r.json.slots.find((s) => s.id === 'ext'), { id: 'ext', type: 'PLA', color: '#ffffff' });
+    const sent = mq.rec.published.filter((p) => p.j.print?.command === 'ams_filament_setting').map((p) => p.j.print);
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].tray_info_idx, 'GFB98');
+    assert.equal(sent[1].ams_id, 254);
+    r = await request(b.port, { path: '/v1/filament', headers: good, body: { slot: 'ams1-3', type: 'ASA', color: '#7c4b00' } });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(mq.commands().filter((c) => c === 'ams_filament_setting').length, 2, 'a slot that already holds it is not written again');
+    const before = mq.rec.published.length;
+    for (const body of [{ slot: 'ams1-3', type: 'PEEK', color: '#000000' }, { slot: 'ams1-3', type: '', color: '#000000' }, { slot: 'x', type: 'PLA', color: '#000000' }, { slot: 'ams1-3', type: 'PLA' }]) {
+      r = await request(b.port, { path: '/v1/filament', headers: good, body });
+      assert.equal(r.status, 400, `${JSON.stringify(body)} ${r.text}`);
+    }
+    assert.equal(mq.rec.published.length, before, 'a bad body never reaches the printer');
+    r = await request(b.port, { path: '/v1/filament', headers: good, body: { slot: 'ams2-1', type: 'PLA', color: '#000000' } });
+    assert.equal(r.status, 409, r.text);
+    assert.match(r.json.error.message, /reports no slot ams2-1/);
+  } finally { await b.stop(); await mq.close(); }
+});
+
+test('filament: 409 during a print and on an RFID-read spool; 504 when the printer does not take it', async (t) => {
+  if (!needCert(t)) return;
+  for (const [opts, body, status, re] of [
+    [{ state: 'RUNNING' }, { slot: 'ams1-1', type: 'PLA', color: '#000000' }, 409, /RUNNING: filament slots are changed between prints/],
+    [{ state: 'IDLE', rfid3: true }, { slot: 'ams1-3', type: 'PLA', color: '#000000' }, 409, /tag the AMS read \(PETG\)/],
+    [{ state: 'IDLE', ignore: true }, { slot: 'ams1-1', type: 'PLA', color: '#000000' }, 504, /PLA #000000 sent for ams1-1, but the printer did not report it/],
+  ]) {
+    const mq = await fakeMqtt(opts);
+    const b = await start(mqttArgs(1, mq.port));
+    try {
+      const r = await request(b.port, { path: '/v1/filament', headers: good, body });
+      assert.equal(r.status, status, r.text);
+      assert.match(r.json.error.message, re);
+      assert.equal(mq.commands().filter((c) => c === 'ams_filament_setting').length, status === 504 ? 1 : 0);
+    } finally { await b.stop(); await mq.close(); }
+  }
 });
 
 test('fan: a printer that ignores set_fan is 504, not "done"', async (t) => {

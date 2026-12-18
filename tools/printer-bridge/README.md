@@ -13,9 +13,9 @@ The bridge now speaks the printer's LAN MQTT (port 8883, user `bblp`, the access
 every print route answers 409 and nothing connects.
 
 It can publish exactly four print commands: `project_file`, `pause`, `resume` and `stop`
-(`MQTT_COMMANDS`). It can also send the `pushall` status request and the five controls in the
-section below (light, `set_fan`, `set_airduct`, `print_speed`, `skip_objects`), each in one exact
-shape. Anything else throws before a byte is written. Every command:
+(`MQTT_COMMANDS`). It can also send the `pushall` status request, the five controls in the
+section below (light, `set_fan`, `set_airduct`, `print_speed`, `skip_objects`) and one AMS slot
+write (`ams_filament_setting`, section "Filament slots"), each in one exact shape. Anything else throws before a byte is written. Every command:
 - reads the printer's state first and refuses the wrong state with a 409. Start needs
   `IDLE`/`FINISH`/`FAILED`, pause needs `RUNNING`/`PREPARE`, resume needs `PAUSE`, and stop needs an
   active print;
@@ -83,6 +83,29 @@ answer is the value the printer reports **after** the command, or 504. Shapes ar
 | `/v1/speed {level: 1-4}` | `print_speed {param:"1".."4"}` (Silent, Standard, Sport, Ludicrous) | 409 when no print is running |
 | `/v1/fanmode {mode}` | `set_airduct {modeId, submode:-1}` | 409 for a mode the printer does not list |
 | `/v1/skip {ids, confirm:"skip"}` | `skip_objects {obj_list}` | 400 without the confirm · 409 when no print, when the running file was not uploaded by this bridge run, for an id the file does not name, and for a skip that leaves no object (that is Stop) |
+
+## Filament slots — founder 2026-12-18 ("add it")
+
+`POST /v1/filament {slot, type, color}` sets one slot's filament type and colour on the printer.
+`slot` is `ams1-1` … `ams4-4` or `ext` (the external spool the status reads, `vir_slot` id 254).
+It sends `ams_filament_setting {ams_id, slot_id, tray_id, tray_info_idx, setting_id, tray_color,
+nozzle_temp_min, nozzle_temp_max, tray_type}`, the shape Bambu Studio sends. The filament id,
+preset id and nozzle range are never the caller's: each type carries its own Bambu generic X2D
+preset (`FILAMENT_PRESETS`, from Bambu Studio 02.08.00.06 `resources/profiles/BBL/filament/Generic
+<T> @BBL X2D.json`, read 2026-12-18). Studio resets a slot whose id, type and temperatures disagree.
+`filamentCommandValid` refuses any other combination before a byte is written.
+
+Refuses: 400 for a slot, type or colour outside that list (PET, PEEK and "empty" included: a
+spool is emptied at the printer) · 409 unless the printer is `IDLE`/`FINISH`/`FAILED` · 409 for a
+slot the printer does not report · 409 for a spool whose RFID tag the AMS read (`tag_uid` or
+`tray_uuid` non-zero). A slot that already holds that type and colour is not written again. The
+answer is the status the printer reports afterwards, or 504 within 10 s.
+`/v1/check` lists the writable types in `filamentTypes`. A page talking to an older bridge
+without that field keeps printer-reported slots read-only.
+
+🔴 **Not yet run on the X2D when this landed.** The X2D report shape was read live on 2026-12-18
+(one AMS, four non-RFID trays, two `vir_slot` entries 254 and 255). The command itself is
+from Bambu Studio's sender and is tested against the fake printer only.
 
 Read only, in `/v1/status`:
 - `hms`: the printer's HMS messages with Bambu's text. The COMMITTED table is `hms_en_20P.json.gz`

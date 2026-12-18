@@ -102,6 +102,24 @@ type Act = { kind: 'idle' } | { kind: 'busy'; what: string } | { kind: 'done'; t
 /** States in which the printer is working on a job: status is polled, and Pause/Stop apply. */
 const ACTIVE = ['PREPARE', 'RUNNING', 'PAUSE', 'SLICING'];
 
+/** Whether a slot the printer reports can be changed from the page, and with which types. `bridgeTypes` null = an
+ *  older bridge with no POST /v1/filament: read-only. Only between prints, and only types both the slicer
+ *  (`slicerTypes`) and the bridge know. */
+export function liveSlotPolicy(bridgeTypes: readonly string[] | null, state: string | null, slicerTypes: readonly string[]): { editable: boolean; types: string[]; why: string } {
+  if (!bridgeTypes) return { editable: false, types: [], why: 'Read from the printer. This printer bridge cannot change it: update the bridge, or change it on the printer.' };
+  if (!state || ACTIVE.includes(state)) return { editable: false, types: [], why: 'Read from the printer. Filament slots are changed between prints.' };
+  return { editable: true, types: slicerTypes.filter((t) => bridgeTypes.includes(t)), why: 'Read from the printer. Saving writes it to the printer.' };
+}
+
+/** The printer-reported slots a person changed in the draft, in order: these, and only these, are written to the
+ *  printer. A slot left empty is never written (a spool is taken out at the printer). */
+export function slotsToWrite(draft: readonly SlotDecl[], saved: readonly SlotDecl[], live: ReadonlySet<string>): SlotDecl[] {
+  return draft.filter((s) => {
+    const was = saved.find((x) => x.id === s.id);
+    return live.has(s.id) && !!s.type && (!was || was.type !== s.type || was.color.toLowerCase() !== s.color.toLowerCase());
+  });
+}
+
 /** AMS tray index the printer's `ams_mapping` wants for a slot id: 'ams1-N' -> N-1, 'ext' -> 254. null = not a slot it knows. */
 export function trayIndex(slotId: string): number | null {
   if (slotId === 'ext') return 254;
@@ -391,6 +409,37 @@ export function PrinterCard(p: PrinterCardProps) {
 
   const d = draft ?? { bedPlate: p.buildPlate, slots: p.slots };
   const liveIds = new Set(haveSerial && status ? status.slots.map((x) => x.id) : []);
+  // A slot the printer reports is written TO the printer (POST /v1/filament), between prints only, and only with a
+  // type both the slicer and the bridge know. An older bridge (no filamentTypes) keeps such a slot read-only.
+  const bridgeTypes = check.kind === 'done' ? check.r.filamentTypes ?? null : null;
+  const policy = liveSlotPolicy(bridgeTypes, status?.state ?? null, p.types);
+  const liveTypes = policy.types;
+  const liveLocked = (id: string) => liveIds.has(id) && !policy.editable;
+  const liveWhy = policy.why;
+  const saveSlots = async () => {
+    if (!draft) return;
+    try {
+      // Printer-reported slots first, one at a time; each answer is what the printer reports afterwards.
+      let rep = status?.slots ?? [];
+      for (const s of slotsToWrite(draft.slots, p.slots, liveIds)) {
+        setSaveMsg(`Setting ${s.label} to ${s.type} on the printer…`);
+        const out = await p.printer.json<PrinterStatus>('POST', '/v1/filament', { slot: s.id, type: s.type, color: s.color }, 30000);
+        rep = out.slots;
+        setStatus(out);
+      }
+      setSaveMsg('Saving…');
+      // A printer-reported slot is saved as the printer now reports it, never as typed.
+      await p.onSaveSlots({ ...draft, slots: draft.slots.map((s) => {
+        const r = liveIds.has(s.id) ? rep.find((x) => x.id === s.id) : undefined;
+        return r ? { ...s, type: r.type, color: r.type && r.color ? r.color : s.color } : s;
+      }) });
+      setDraft(null);
+      setSaveMsg('Saved.');
+    } catch (e) {
+      setSaveMsg(`Not saved: ${e instanceof Error ? e.message : String(e)}`);
+      await readStatus();
+    }
+  };
 
   return (
     <section className="p3d-printers" aria-label="Printers" data-testid="p3d-printers">
@@ -676,7 +725,9 @@ export function PrinterCard(p: PrinterCardProps) {
           </summary>
           <p className="p3d-sub" data-testid="p3d-slots-source">
             {liveIds.size
-              ? 'Filament is read from the printer: change a spool there and it shows here within 30 s. Slots the printer does not report are declared by you.'
+              ? bridgeTypes
+                ? 'Filament is read from the printer. Change a slot here and Save writes it to the printer (between prints), or change it on the printer: it shows here within 30 s. Slots the printer does not report are declared by you.'
+                : 'Filament is read from the printer: change a spool there and it shows here within 30 s. Slots the printer does not report are declared by you.'
               : 'Declared by you: which filament is loaded where. The printer is not read (the printer bridge needs --serial for that).'}
           </p>
           <label>
@@ -695,14 +746,15 @@ export function PrinterCard(p: PrinterCardProps) {
               <span className="p3d-slotname">{s.label}</span>
               <select
                 value={s.type}
-                disabled={liveIds.has(s.id)}
-                title={liveIds.has(s.id) ? 'Read from the printer' : undefined}
+                disabled={liveLocked(s.id)}
+                title={liveIds.has(s.id) ? liveWhy : undefined}
                 aria-label={`Filament in ${s.label}`}
                 onChange={(e) => setDraft({ ...d, slots: d.slots.map((x, k) => (k === i ? { ...x, type: e.target.value } : x)) })}
                 data-testid={`p3d-slot-type-${s.id}`}
               >
-                <option value="">empty</option>
-                {p.types.map((t) => (
+                {/* A reported slot is emptied by taking the spool out at the printer, not from here. */}
+                {(!liveIds.has(s.id) || !s.type) && <option value="">empty</option>}
+                {(liveIds.has(s.id) ? [...new Set([...(s.type ? [s.type] : []), ...liveTypes])] : p.types).map((t) => (
                   <option key={t} value={t}>
                     {t}
                   </option>
@@ -712,8 +764,10 @@ export function PrinterCard(p: PrinterCardProps) {
                 type="color"
                 value={s.color}
                 aria-label={`Colour of the filament in ${s.label}`}
-                disabled={liveIds.has(s.id)}
+                disabled={liveLocked(s.id)}
+                title={liveIds.has(s.id) ? liveWhy : undefined}
                 onChange={(e) => setDraft({ ...d, slots: d.slots.map((x, k) => (k === i ? { ...x, color: e.target.value } : x)) })}
+                data-testid={`p3d-slot-color-${s.id}`}
               />
               {liveIds.has(s.id) && <span className="p3d-sub">from the printer</span>}
             </div>
@@ -722,17 +776,7 @@ export function PrinterCard(p: PrinterCardProps) {
             <button
               type="button"
               disabled={!draft}
-              onClick={async () => {
-                if (!draft) return;
-                setSaveMsg('Saving…');
-                try {
-                  await p.onSaveSlots(draft);
-                  setDraft(null);
-                  setSaveMsg('Saved.');
-                } catch (e) {
-                  setSaveMsg(`Not saved: ${e instanceof Error ? e.message : String(e)}`);
-                }
-              }}
+              onClick={() => void saveSlots()}
               data-testid="p3d-slots-save"
             >
               Save slots

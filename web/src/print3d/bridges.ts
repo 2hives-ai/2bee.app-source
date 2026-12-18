@@ -435,6 +435,9 @@ export interface PrinterCheck {
   seen?: SeenPrinter[] | null;
   /** 'listening' | 'off' | 'not listening: <reason>'. */
   discovery?: string;
+  /** Filament types the bridge can write to a printer-reported slot (POST /v1/filament). Absent from an older
+   *  bridge: then a slot the printer reports cannot be changed from the page. */
+  filamentTypes?: string[];
 }
 
 export interface SeenPrinter {
@@ -504,7 +507,8 @@ export interface PrinterStatus {
   objects?: { id: number; name: string; hull?: [number, number][] }[] | null;
   /** The file's own `printable_area` polygon, bed mm; null when the file does not state it. */
   printableArea?: [number, number][] | null;
-  slots: { id: string; type: string }[];
+  /** color: "#rrggbb" as the printer reports it, null when it reports none. */
+  slots: { id: string; type: string; color?: string | null }[];
 }
 
 export interface PrinterFan {
