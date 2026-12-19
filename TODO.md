@@ -6949,3 +6949,31 @@ verdict tables before switching. Not done today — no measured contention budge
 ⚠ **And the leg has no scheduled runner at all** (measured 2026-09-26: no cron, no hook, no
 `fleet_gate_check.py` row runs `slicer_gate_check.mjs`), so speeding it up changes nothing until
 something runs it. Raised with `ceo` in the audit reply.
+
+## #171 · ⚠ OPEN 2026-12-19 — the 2D boolean kernel refuses a valid nested difference that subtracts the same offset outline twice
+
+Found while rebuilding the shop for cad's gutter clip (`hardware/cad/2bee_household/gutter_clip_3d.scad` at `801c2455c9`).
+OpenSCAD renders that file cleanly. Our machine render (`evaluateForMachine`, `web/src/cad/machine.ts`) drew nothing, so
+`npm run shop` dropped it with "the preview draws, but the render (`$preview` false) produced no triangles". The preview
+passes only because it runs at `$fn = 32`.
+
+Kernel refusal, `web/src/cad/mesh.ts` `regionsFromUpwardFaces`: "the 2D boolean result overlaps itself, so it has no single outline".
+
+Smallest failing case found (with `bead_env()` from that file, a hull of two circles and a thin square):
+`difference() { difference() { offset(r = 2.1) bead_env(); offset(r = 0.3) bead_env(); } offset(r = 0.3) bead_env(); }`
+- It fails at `$fn = 48`, 64 and 96, and passes at 32.
+- The flat three-operand form passes, so the failure needs the inner result to be read back
+  (`regionsFromUpwardFaces`: weld + T-junction repair) and then cut again along the same edges.
+- The same shape with `circle()`, `square()` or a bare `bead_env()` instead of the offset hull passes.
+
+The refusal is correct behaviour (nothing approximate is drawn). The defect is that the kernel cannot compute a
+boolean OpenSCAD computes. Probable cause, not yet proven: the read-back moves or inserts vertices on the inner
+boundary, so the second cut meets edges that are nearly coincident but not equal, and the BSP leaves slivers.
+
+Workaround sent to cad (ticket 2026-12-19, gutter clip). Drop the inner `offset(r = clr)` cut from the shell, since the
+outer difference subtracts the same outline. `openscad-dev --backend=manifold` gives a byte-identical STL for the two forms
+(md5 `b7f17d21…` both), and our kernel renders the rewrite at print resolution, trusted.
+
+Fix direction: an exact 2D polygon clipper for `boolean2D` in place of the BSP prism route, or snap the read-back
+vertices back onto the input outlines. Either one needs a licence check (AGPL) and its own red/green test, starting from
+the case above.
