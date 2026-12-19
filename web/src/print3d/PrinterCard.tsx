@@ -64,6 +64,9 @@ export interface PrinterCardProps {
   /** Slot id per filament, in the G-code's filament order (filament 1 first). Empty = order unknown: Start stays off. */
   filamentSlots: string[];
   jobName: string;
+  /** The plate's file name on the printer, from plateFileName() (parts, copies, filament, plate n of m). The bridge
+   *  adds the G-code hash. Empty = fall back to `<jobName>-plate<n>`. */
+  fileName?: string;
   /** Fetches the plate's G-code from the engine bridge. */
   getGcode: () => Promise<string>;
   /** Declared slots + build plate (edited here, stored by the engine bridge). */
@@ -305,7 +308,7 @@ export function PrinterCard(p: PrinterCardProps) {
     setUp({ kind: 'uploading' });
     try {
       const gcode = await p.getGcode();
-      const r = await p.printer.json<PrinterUpload>('POST', '/v1/upload', { name: `${p.jobName}-plate${plate}`, gcode, ...(startable ? { amsMapping: mapping, expectTypes: types } : {}) }, 180000);
+      const r = await p.printer.json<PrinterUpload>('POST', '/v1/upload', { name: p.fileName || `${p.jobName}-plate${plate}`, gcode, ...(startable ? { amsMapping: mapping, expectTypes: types } : {}) }, 180000);
       // The plate changed while the file was on its way: the file is the old slice, so it is not offered for Start.
       if (sliceKeyRef.current !== rec.key) {
         setUp({ kind: 'failed', why: 'the plate changed while uploading, so that file is not offered for Start: upload again' });

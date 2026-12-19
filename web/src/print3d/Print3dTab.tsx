@@ -23,6 +23,7 @@
 // 🔴 NOTHING HAS PRINTED FROM THIS TAB. The banner says so on screen.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { plateFileName } from './fileName';
 import { Assistant } from './Assistant';
 import {
   applyDiscovery,
@@ -1637,6 +1638,12 @@ export function Print3dTab({ active = true, fetchImpl, transport }: Print3dTabPr
             slotsUsed={slotsUsedHere}
             filamentSlots={filamentSlotsOf(r1)}
             jobName={job.name}
+            fileName={plateFileName({
+              parts: plateObjects(job, showPlate).map((o) => job.files[o.file]?.name ?? ''),
+              types: filamentSlotsOf(r1).map((id) => slots.find((s) => s.id === id)?.type ?? ''),
+              plate: nums.length ? showPlate : null,
+              plates: nums.length,
+            })}
             getGcode={() => engine.text(`/v1/gcode/${r1?.id ?? ''}`, 60000)}
             slots={slots}
             types={slotsReply?.types ?? []}
